@@ -10,6 +10,7 @@ from aware.contracts import (
     WorkflowTool,
 )
 from aware.policies import ActionPolicy
+from aware.runtime import WorkflowRunner
 from aware.storage import (
     JsonCodec,
     RunEvent,
@@ -33,5 +34,6 @@ __all__ = [
     "Subworkflow",
     "WorkflowCodec",
     "WorkflowDefinition",
+    "WorkflowRunner",
     "WorkflowTool",
 ]

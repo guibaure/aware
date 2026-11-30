@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from collections.abc import Mapping
+from typing import Generic, cast
+
+from aware.composition import CompiledBranch, compile_workflow
+from aware.contracts import AgentDriver, RunResult, State, WorkflowDefinition, WorkflowTool
+from aware.policies import ActionPolicy
+from aware.storage import JsonCodec, RunRecord, RunStore, WorkflowCodec
+
+_UNSET = object()
+
+
+class WorkflowRunner(Generic[State]):
+    def __init__(
+        self,
+        tools: Mapping[str, WorkflowTool[State]],
+        store: RunStore,
+        *,
+        definition: WorkflowDefinition[State] | None = None,
+        driver: AgentDriver[State] | None = None,
+        policies: Mapping[str, ActionPolicy] | None = None,
+        codec: WorkflowCodec[State] | None = None,
+        max_steps: int = 32,
+    ):
+        if (definition is None) == (driver is None):
+            raise ValueError("provide either a workflow definition or an agent driver")
+        if max_steps <= 0:
+            raise ValueError("max_steps must be positive")
+        if any(name != tool.name for name, tool in tools.items()):
+            raise ValueError("tool keys must equal tool names")
+        self.tools = dict(tools)
+        self.store = store
+        self.definition = definition
+        self.driver = driver
+        self.identity = definition.identity if definition else driver.identity
+        compiled = compile_workflow(definition, self.tools) if definition else None
+        self.steps = {step.name: step for step in compiled.steps} if compiled else {}
+        self.start_step = compiled.start if compiled else None
+        self.policies = {key: ActionPolicy(value) for key, value in (policies or {}).items()}
+        self.codec = codec or JsonCodec()
+        self.max_steps = max_steps
+
+    def start(self, state: State, *, run_id: str | None = None) -> RunResult[State]:
+        row: RunRecord = {
+            "run_id": run_id or uuid.uuid4().hex, "workflow_id": self.identity,
+            "status": "ready", "state": self.codec.encode(state), "step_count": 0,
+            "next_step": self.start_step,
+            "pending_tool": None, "approved": 0, "error": "",
+        }
+        self.store.create(row)
+        return self._advance(row)
+
+    def resume(
+        self,
+        run_id: str,
+        *,
+        approve: bool | None = None,
+        resolution: str | None = None,
+        completed_state: State | object = _UNSET,
+    ) -> RunResult[State]:
+        row = self.store.load(run_id)
+        if row["workflow_id"] != self.identity:
+            raise ValueError("run belongs to a different workflow")
+        if row["status"] == "awaiting_approval":
+            if approve is None:
+                return self._result(row)
+            if not approve:
+                row.update(status="rejected", error="action rejected")
+                self.store.save(row, event=(row["pending_tool"], "rejected"))
+                return self._result(row)
+            row.update(status="ready", approved=1, error="")
+            self.store.save(row, event=(row["pending_tool"], "approved"))
+        elif row["status"] == "uncertain":
+            if resolution is None:
+                return self._result(row)
+            if resolution == "completed":
+                if completed_state is _UNSET:
+                    raise ValueError("completed resolution requires the resulting state")
+                self._complete(row, row["pending_tool"], cast(State, completed_state), "resolved_completed")
+                return self._advance(row) if row["status"] == "ready" else self._result(row)
+            if resolution != "retry":
+                raise ValueError("resolution must be retry or completed")
+            row.update(status="ready", error="")
+            self.store.save(row, event=(row["pending_tool"], "retry_authorized"))
+        elif approve is not None or resolution is not None:
+            raise ValueError("run is not waiting for approval or resolution")
+        if row["status"] != "ready":
+            return self._result(row)
+        return self._advance(row)
+
+    def _advance(self, row: RunRecord) -> RunResult[State]:
+        while True:
+            if self.definition:
+                current = row["next_step"]
+                if current is None:
+                    row["status"] = "completed"
+                    self.store.save(row)
+                    return self._result(row)
+                step = self.steps[current]
+                tool_name = None if isinstance(step, CompiledBranch) else step.tool
+            elif row["pending_tool"]:
+                tool_name = row["pending_tool"]
+            else:
+                try:
+                    tool_name = self.driver.choose(
+                        self.codec.decode(row["state"]), tuple(self.tools)
+                    )
+                except Exception as exc:
+                    row.update(status="failed", error=f"driver: {exc}")
+                    self.store.save(row)
+                    return self._result(row)
+                if tool_name is None:
+                    row["status"] = "completed"
+                    self.store.save(row)
+                    return self._result(row)
+            if row["step_count"] >= self.max_steps:
+                row.update(status="limit_reached", error="step limit reached")
+                self.store.save(row)
+                return self._result(row)
+            if self.definition and isinstance(step, CompiledBranch):
+                self._branch(row, step)
+                if row["status"] == "failed":
+                    return self._result(row)
+                continue
+            tool = self.tools.get(tool_name)
+            if tool is None:
+                row.update(status="failed", error=f"unknown tool {tool_name!r}")
+                self.store.save(row)
+                return self._result(row)
+            policy = self.policies.get(tool_name)
+            if policy is None:
+                policy = ActionPolicy.FORBIDDEN if tool.external_effect else ActionPolicy.AUTOMATIC
+            if policy == ActionPolicy.FORBIDDEN:
+                row.update(status="forbidden", pending_tool=tool_name, error="action forbidden")
+                self.store.save(row, event=(tool_name, "forbidden"))
+                return self._result(row)
+            if policy == ActionPolicy.APPROVAL and not row["approved"]:
+                row.update(status="awaiting_approval", pending_tool=tool_name)
+                self.store.save(row, event=(tool_name, "approval_requested"))
+                return self._result(row)
+            key = hashlib.sha256(
+                f"{row['run_id']}:{row['step_count']}:{tool_name}".encode()
+            ).hexdigest()
+            if tool.external_effect:
+                row.update(status="uncertain", pending_tool=tool_name)
+                self.store.save(row, event=(tool_name, "effect_started"))
+            try:
+                state = tool.run(self.codec.decode(row["state"]), key)
+            except Exception as exc:
+                row.update(status="uncertain" if tool.external_effect else "failed",
+                           pending_tool=tool_name, error=f"{type(exc).__name__}: {exc}")
+                self.store.save(row, event=(tool_name, row["status"]))
+                return self._result(row)
+            try:
+                self._complete(row, tool_name, state, "completed")
+            except (TypeError, ValueError) as exc:
+                row.update(status="uncertain" if tool.external_effect else "failed",
+                           pending_tool=tool_name, error=f"cannot persist tool result: {exc}")
+                self.store.save(row, event=(tool_name, row["status"]))
+                return self._result(row)
+            if row["status"] == "completed":
+                return self._result(row)
+
+    def _branch(self, row: RunRecord, step: CompiledBranch[State]) -> None:
+        row["step_count"] += 1
+        try:
+            choice = step.choose(self.codec.decode(row["state"]))
+            if choice is not None and choice not in step.targets:
+                raise ValueError(f"undeclared branch target {choice!r}")
+            destination = step.exit_step if choice is None else step.targets[choice]
+        except Exception as exc:
+            row.update(status="failed", error=f"branch {step.name}: {exc}")
+            self.store.save(row, event=(step.name, "failed"))
+            return
+        row.update(next_step=destination, pending_tool=None, approved=0, error="")
+        self.store.save(row, event=(step.name, "branch:" + json.dumps(destination)))
+
+    def _complete(
+        self, row: RunRecord, tool_name: str, state: State, outcome: str
+    ) -> RunResult[State]:
+        encoded = self.codec.encode(state)
+        next_step = self.steps[row["next_step"]].next_step if self.definition else None
+        row.update(
+            status="ready", state=encoded, step_count=row["step_count"] + 1,
+            next_step=next_step, pending_tool=None, approved=0, error="",
+        )
+        self.store.save(row, event=(tool_name, outcome))
+        if self.definition and next_step is None:
+            row["status"] = "completed"
+            self.store.save(row)
+        return self._result(row)
+
+    def _result(self, row: RunRecord) -> RunResult[State]:
+        return RunResult(
+            row["run_id"], row["status"], self.codec.decode(row["state"]),
+            row["step_count"], row["pending_tool"], row["error"],
+            self.store.events(row["run_id"]),
+        )
