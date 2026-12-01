@@ -12,28 +12,21 @@ from aware.contracts import (
 from aware.policies import ActionPolicy
 from aware.runtime import WorkflowRunner
 from aware.storage import (
+    BenchmarkStore,
+    CampaignRecord,
+    CaseReservation,
     JsonCodec,
     RunEvent,
     RunRecord,
     RunStore,
+    SQLiteBenchmarkStore,
     SQLiteRunStore,
     WorkflowCodec,
 )
 
 __all__ = [
-    "ActionPolicy",
-    "AgentDriver",
-    "Branch",
-    "JsonCodec",
-    "RunEvent",
-    "RunRecord",
-    "RunResult",
-    "RunStore",
-    "SQLiteRunStore",
-    "Step",
-    "Subworkflow",
-    "WorkflowCodec",
-    "WorkflowDefinition",
-    "WorkflowRunner",
-    "WorkflowTool",
+    "BenchmarkStore", "CampaignRecord", "CaseReservation", "RunEvent", "RunRecord",
+    "RunStore", "SQLiteBenchmarkStore", "WorkflowCodec",
+    "ActionPolicy", "AgentDriver", "JsonCodec", "RunResult", "SQLiteRunStore",
+    "Branch", "Subworkflow", "Step", "WorkflowDefinition", "WorkflowRunner", "WorkflowTool",
 ]
