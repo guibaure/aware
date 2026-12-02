@@ -18,13 +18,19 @@ from aware.matching.contracts import (
     StageOutcome,
     StageSnapshot,
 )
+from aware.matching.engine import (
+    ComponentRegistry,
+    Pipeline,
+)
 
 __all__ = [
     "Candidate",
     "CandidateBatch",
+    "ComponentRegistry",
     "ComponentRequirements",
     "ComponentSelection",
     "MatchResult",
+    "Pipeline",
     "PipelineOutcome",
     "PipelineResult",
     "PipelineSpec",
