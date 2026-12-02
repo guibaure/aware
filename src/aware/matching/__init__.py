@@ -22,8 +22,14 @@ from aware.matching.engine import (
     ComponentRegistry,
     Pipeline,
 )
+from aware.matching.preparation import (
+    BuilderPreparation,
+    PreparedRepresentation,
+    RepresentationBuilder,
+)
 
 __all__ = [
+    "BuilderPreparation",
     "Candidate",
     "CandidateBatch",
     "ComponentRegistry",
@@ -38,6 +44,8 @@ __all__ = [
     "PreparationProvenance",
     "PreparedCatalogueContext",
     "PreparedQueryContext",
+    "PreparedRepresentation",
+    "RepresentationBuilder",
     "RepresentationRequirement",
     "RerankResult",
     "StageOutcome",
