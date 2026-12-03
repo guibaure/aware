@@ -7,9 +7,9 @@ from aware.examples.document_review import document_runner, run_demo
 
 def test_document_review_requires_approval_inside_the_subworkflow(tmp_path):
     path = tmp_path / "review.sqlite3"
-    first = document_runner(SQLiteRunStore(path)).start({
-        "document": {"number": "local-1", "text": "Security and privacy. Synthetic text."}
-    })
+    first = document_runner(SQLiteRunStore(path)).start(
+        {"document": {"number": "local-1", "text": "Security and privacy. Synthetic text."}}
+    )
     assert first.status == "awaiting_approval"
     assert first.step_count == 3
     assert first.state["matched_rules"] == ["security"]
@@ -17,7 +17,11 @@ def test_document_review_requires_approval_inside_the_subworkflow(tmp_path):
     assert "disposition" not in first.state
     assert SQLiteRunStore(path).load(first.run_id)["next_step"] == "review/publish"
     result = document_runner(SQLiteRunStore(path)).resume(first.run_id, approve=True)
-    assert (result.status, result.step_count, result.state["disposition"]) == ("completed", 4, "published")
+    assert (result.status, result.step_count, result.state["disposition"]) == (
+        "completed",
+        4,
+        "published",
+    )
     assert "Synthetic text" not in str(result.trace)
 
 
@@ -26,7 +30,9 @@ def test_document_demo_evaluates_structured_results_and_reuses_completed_cases(t
     assert report.metrics["local"]["state_valid"] == 1
     assert report.metrics["local"]["state_valid_denominator"] == 2
     assert validate_predeployment(report, minimum={"state_valid": 1, "coverage": 1})["passed"]
-    assert all(row.prediction is None and row.probability is None for row in report.results["local"])
+    assert all(
+        row.prediction is None and row.probability is None for row in report.results["local"]
+    )
     assert run_demo(tmp_path) == report
     with sqlite3.connect(tmp_path / "workflows.sqlite3") as connection:
         assert connection.execute("SELECT count(*) FROM runs").fetchone() == (2,)

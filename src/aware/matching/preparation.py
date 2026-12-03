@@ -34,9 +34,10 @@ class PreparedRepresentation:
 class RepresentationBuilder:
     requirement: RepresentationRequirement
     catalogue: Callable[[object, PreparedCatalogueContext], object] | None = None
-    batch_query: Callable[
-        [Sequence[PreparedQueryContext], PreparedCatalogueContext], Sequence[object]
-    ] | None = None
+    batch_query: (
+        Callable[[Sequence[PreparedQueryContext], PreparedCatalogueContext], Sequence[object]]
+        | None
+    ) = None
     query: Callable[[PreparedQueryContext, PreparedCatalogueContext], object] | None = None
 
 
@@ -84,7 +85,10 @@ class BuilderPreparation:
         )
         for builder in self._selected(requirements, "catalogue"):
             result = _prepared(builder.catalogue(catalogue, context))
-            representations = {**context.representations, builder.requirement.identity: result.value}
+            representations = {
+                **context.representations,
+                builder.requirement.identity: result.value,
+            }
             context = replace(
                 context,
                 records=result.records if result.records is not None else context.records,
@@ -110,7 +114,9 @@ class BuilderPreparation:
         for builder in self._selected(requirements, "batch_query"):
             results = builder.batch_query(contexts, catalogue)
             if isinstance(results, (str, bytes)) or not isinstance(results, Sequence):
-                raise TypeError(f"batch builder {builder.requirement.name!r} must return a sequence")
+                raise TypeError(
+                    f"batch builder {builder.requirement.name!r} must return a sequence"
+                )
             if len(results) != len(contexts):
                 raise ValueError(
                     f"batch builder {builder.requirement.name!r} returned {len(results)} "
@@ -131,9 +137,7 @@ class BuilderPreparation:
         context = replace(query, provenance=replace(query.provenance, lifecycle="query"))
         for builder in self._selected(requirements, "query"):
             result = _prepared(builder.query(context, catalogue))
-            context = _with_query_representation(
-                context, builder.requirement, result, "query"
-            )
+            context = _with_query_representation(context, builder.requirement, result, "query")
         return context
 
     def _selected(
@@ -154,8 +158,7 @@ class BuilderPreparation:
         return tuple(
             builder
             for builder in self.builders
-            if builder.requirement.identity in requested
-            and getattr(builder, lifecycle) is not None
+            if builder.requirement.identity in requested and getattr(builder, lifecycle) is not None
         )
 
 

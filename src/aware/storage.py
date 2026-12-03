@@ -113,7 +113,8 @@ class SQLiteRunStore:
         with sqlite3.connect(self.path) as connection:
             connection.execute(
                 "INSERT INTO runs VALUES (:run_id,:workflow_id,:status,:state,:step_count,"
-                ":next_step,:pending_tool,:approved,:error)", row,
+                ":next_step,:pending_tool,:approved,:error)",
+                row,
             )
 
     def load(self, run_id: str) -> RunRecord:
@@ -129,7 +130,8 @@ class SQLiteRunStore:
             connection.execute(
                 "UPDATE runs SET status=:status,state=:state,step_count=:step_count,"
                 "next_step=:next_step,pending_tool=:pending_tool,approved=:approved,"
-                "error=:error WHERE run_id=:run_id", row,
+                "error=:error WHERE run_id=:run_id",
+                row,
             )
             if event is not None:
                 connection.execute(

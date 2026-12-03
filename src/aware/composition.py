@@ -31,7 +31,9 @@ def compile_workflow(
     steps: list[Step | CompiledBranch[State]] = []
 
     def expand(
-        workflow: WorkflowDefinition[State], prefix: str, exit_step: str | None,
+        workflow: WorkflowDefinition[State],
+        prefix: str,
+        exit_step: str | None,
         ancestors: tuple[int, ...],
     ) -> None:
         if id(workflow) in ancestors:
@@ -46,10 +48,14 @@ def compile_workflow(
         for step in workflow.steps:
             name = prefix + step.name
             if isinstance(step, Branch):
-                steps.append(CompiledBranch(
-                    name, step.choose, {target: prefix + target for target in step.targets},
-                    exit_step,
-                ))
+                steps.append(
+                    CompiledBranch(
+                        name,
+                        step.choose,
+                        {target: prefix + target for target in step.targets},
+                        exit_step,
+                    )
+                )
                 continue
             next_step = prefix + step.next_step if step.next_step is not None else exit_step
             if isinstance(step, Subworkflow):
@@ -68,9 +74,11 @@ def compile_workflow(
         return name
 
     compiled = tuple(
-        replace(step, next_step=destination(step.next_step)) if isinstance(step, Step)
+        replace(step, next_step=destination(step.next_step))
+        if isinstance(step, Step)
         else replace(
-            step, targets={key: destination(value) for key, value in step.targets.items()},
+            step,
+            targets={key: destination(value) for key, value in step.targets.items()},
             exit_step=destination(step.exit_step),
         )
         for step in steps

@@ -30,7 +30,8 @@ class EvaluationResult:
             raise ValueError("unknown evaluation status")
         if self.probability is not None and (
             not isinstance(self.probability, (int, float))
-            or not math.isfinite(self.probability) or not 0 <= self.probability <= 1
+            or not math.isfinite(self.probability)
+            or not 0 <= self.probability <= 1
         ):
             raise ValueError("probability must be between zero and one")
         if any(not math.isfinite(value) for value in self.metrics.values()):
@@ -73,16 +74,24 @@ def binary_metrics(
             brier_sum += (result.probability - int(case.reference)) ** 2
     evaluated = tp + fp + fn + tn
     return {
-        "cases": len(cases), "reference_available": labelled,
+        "cases": len(cases),
+        "reference_available": labelled,
         "reference_missing": len(cases) - labelled,
-        "completed": counts["completed"], "abstained": counts["abstained"],
-        "rejected": counts["rejected"], "empty": counts["empty"],
-        "failed": counts["failed"], "evaluated_with_reference": evaluated,
+        "completed": counts["completed"],
+        "abstained": counts["abstained"],
+        "rejected": counts["rejected"],
+        "empty": counts["empty"],
+        "failed": counts["failed"],
+        "evaluated_with_reference": evaluated,
         "coverage": ratio(evaluated, labelled),
-        "true_positive": tp, "false_positive": fp,
-        "false_negative": fn, "true_negative": tn,
-        "precision_denominator": tp + fp, "recall_denominator": tp + fn,
-        "precision": ratio(tp, tp + fp), "recall": ratio(tp, tp + fn),
+        "true_positive": tp,
+        "false_positive": fp,
+        "false_negative": fn,
+        "true_negative": tn,
+        "precision_denominator": tp + fp,
+        "recall_denominator": tp + fn,
+        "precision": ratio(tp, tp + fp),
+        "recall": ratio(tp, tp + fn),
         "accuracy": ratio(tp + tn, evaluated),
         "brier_denominator": probability_count,
         "brier_score": ratio(brier_sum, probability_count),
@@ -103,7 +112,11 @@ def state_metrics(
     for status in ("completed", "abstained", "rejected", "empty", "failed"):
         metrics[status] = sum(row.status == status for row in results)
     metrics["coverage"] = ratio(
-        sum(by_case[case.case_id].status == "completed" for case in cases if case.reference_available),
+        sum(
+            by_case[case.case_id].status == "completed"
+            for case in cases
+            if case.reference_available
+        ),
         metrics["reference_available"],
     )
     names = {name for row in results for name in row.metrics}
@@ -122,33 +135,45 @@ def metric_delta(baseline: float | None, candidate: float | None) -> float | Non
 
 
 def _evaluable_pairs(pairs: Sequence[CasePair]) -> list[CasePair]:
-    return [(case, left, right) for case, left, right in pairs
-            if case.reference_available and left.status == right.status == "completed"]
+    return [
+        (case, left, right)
+        for case, left, right in pairs
+        if case.reference_available and left.status == right.status == "completed"
+    ]
 
 
 def binary_comparison(pairs: Sequence[CasePair]) -> dict[str, object]:
     """Compare completed boolean predictions on cases with an available reference."""
     paired = _evaluable_pairs(pairs)
     if not paired:
-        return {"paired_cases": 0, "precision_difference": None,
-                "recall_difference": None, "accuracy_difference": None,
-                "brier_difference": None}
+        return {
+            "paired_cases": 0,
+            "precision_difference": None,
+            "recall_difference": None,
+            "accuracy_difference": None,
+            "brier_difference": None,
+        }
     if any(type(case.reference) is not bool for case, _, _ in paired):
         raise ValueError("paired binary comparison requires boolean references")
-    if any(type(a.prediction) is not bool or type(b.prediction) is not bool
-           for _, a, b in paired):
+    if any(type(a.prediction) is not bool or type(b.prediction) is not bool for _, a, b in paired):
         raise ValueError("paired binary comparison requires boolean predictions")
     left_correct = sum(a.prediction == case.reference for case, a, _ in paired)
     right_correct = sum(b.prediction == case.reference for case, _, b in paired)
-    probabilities = [(case, a, b) for case, a, b in paired
-                     if a.probability is not None and b.probability is not None]
-    brier_change = ratio(sum(
-        (b.probability - int(case.reference)) ** 2
-        - (a.probability - int(case.reference)) ** 2
-        for case, a, b in probabilities
-    ), len(probabilities))
+    probabilities = [
+        (case, a, b)
+        for case, a, b in paired
+        if a.probability is not None and b.probability is not None
+    ]
+    brier_change = ratio(
+        sum(
+            (b.probability - int(case.reference)) ** 2 - (a.probability - int(case.reference)) ** 2
+            for case, a, b in probabilities
+        ),
+        len(probabilities),
+    )
     return {
-        "paired_cases": len(paired), "probability_pairs": len(probabilities),
+        "paired_cases": len(paired),
+        "probability_pairs": len(probabilities),
         "accuracy_difference": ratio(right_correct - left_correct, len(paired)),
         "brier_difference": brier_change,
     }
@@ -158,16 +183,24 @@ def identifier_set_comparison(pairs: Sequence[CasePair]) -> dict[str, object]:
     """Compare micro precision and recall for completed sets of string identifiers."""
     paired = _evaluable_pairs(pairs)
     if not paired:
-        return {"paired_cases": 0, "precision_difference": None,
-                "recall_difference": None, "accuracy_difference": None,
-                "brier_difference": None}
-    if not all(isinstance(case.reference, (list, tuple, set, frozenset)) and
-               isinstance(a.prediction, (list, tuple, set, frozenset)) and
-               isinstance(b.prediction, (list, tuple, set, frozenset))
-               for case, a, b in paired):
+        return {
+            "paired_cases": 0,
+            "precision_difference": None,
+            "recall_difference": None,
+            "accuracy_difference": None,
+            "brier_difference": None,
+        }
+    if not all(
+        isinstance(case.reference, (list, tuple, set, frozenset))
+        and isinstance(a.prediction, (list, tuple, set, frozenset))
+        and isinstance(b.prediction, (list, tuple, set, frozenset))
+        for case, a, b in paired
+    ):
         raise ValueError("paired comparison requires identifier-set labels")
-    totals = {"left": {"expected": 0, "proposed": 0, "correct": 0},
-              "right": {"expected": 0, "proposed": 0, "correct": 0}}
+    totals = {
+        "left": {"expected": 0, "proposed": 0, "correct": 0},
+        "right": {"expected": 0, "proposed": 0, "correct": 0},
+    }
     for case, a, b in paired:
         reference = set(case.reference)
         if any(not isinstance(value, str) or not value for value in reference):
@@ -181,7 +214,9 @@ def identifier_set_comparison(pairs: Sequence[CasePair]) -> dict[str, object]:
             totals[side]["correct"] += len(reference & prediction)
     before, after = totals["left"], totals["right"]
     return {
-        "paired_cases": len(paired), "left": before, "right": after,
+        "paired_cases": len(paired),
+        "left": before,
+        "right": after,
         "precision_difference": metric_delta(
             ratio(before["correct"], before["proposed"]),
             ratio(after["correct"], after["proposed"]),

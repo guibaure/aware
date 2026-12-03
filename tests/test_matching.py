@@ -30,10 +30,14 @@ class Preparation:
         return PreparedCatalogueContext(catalogue, catalogue)
 
     def prepare_batch(self, queries, catalogue, requirements):
-        return tuple(PreparedQueryContext(
-            query_id=query.query_id, source=query,
-            provenance=PreparationProvenance("batch"),
-        ) for query in queries)
+        return tuple(
+            PreparedQueryContext(
+                query_id=query.query_id,
+                source=query,
+                provenance=PreparationProvenance("batch"),
+            )
+            for query in queries
+        )
 
     def prepare_query(self, query, catalogue, requirements):
         return PreparedQueryContext(query_id=query.query_id, source=query.source)
@@ -58,7 +62,9 @@ def test_query_id_works_with_a_plain_query():
     assert result.outcome == PipelineOutcome.COMPLETED
     assert result.candidates.identities == ("item-1",)
     assert [stage.path for stage in result.stage_snapshots] == [
-        "retrieval", "matching", "reranking",
+        "retrieval",
+        "matching",
+        "reranking",
     ]
 
 

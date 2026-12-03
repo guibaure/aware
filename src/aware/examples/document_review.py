@@ -62,32 +62,41 @@ class RuleRetriever:
         words = query.representation(TOKENS)
         candidates = tuple(
             Candidate(key, scores={"overlap": float(len(words & tokens))})
-            for key, tokens in catalogue.representation(TOKENS).items() if words & tokens
+            for key, tokens in catalogue.representation(TOKENS).items()
+            if words & tokens
         )
         return CandidateBatch(candidates)
 
 
 def document_pipeline() -> Pipeline:
     preparation = BuilderPreparation(
-        (RepresentationBuilder(
-            TOKENS,
-            catalogue=lambda source, context: {
-                key: _tokens(rule.keywords) for key, rule in context.records.items()
-            },
-            query=lambda query, catalogue: _tokens(query.source.text),
-        ),),
+        (
+            RepresentationBuilder(
+                TOKENS,
+                catalogue=lambda source, context: {
+                    key: _tokens(rule.keywords) for key, rule in context.records.items()
+                },
+                query=lambda query, catalogue: _tokens(query.source.text),
+            ),
+        ),
         catalogue_records=lambda source: source,
         query_id=lambda document: document.number,
     )
-    return Pipeline(PipelineSpec("documents", "rules"), ComponentRegistry(
-        preparations={"documents": lambda parameters: preparation},
-        retrievers={"rules": lambda parameters: RuleRetriever()},
-    ))
+    return Pipeline(
+        PipelineSpec("documents", "rules"),
+        ComponentRegistry(
+            preparations={"documents": lambda parameters: preparation},
+            retrievers={"rules": lambda parameters: RuleRetriever()},
+        ),
+    )
 
 
 def document_runner(store: RunStore) -> WorkflowRunner[DocumentState]:
     pipeline = document_pipeline()
-    catalogue = {"security": ReviewRule("security privacy"), "finance": ReviewRule("invoice budget")}
+    catalogue = {
+        "security": ReviewRule("security privacy"),
+        "finance": ReviewRule("invoice budget"),
+    }
 
     def classify(state: DocumentState, key: str) -> DocumentState:
         result = pipeline.run(catalogue, Document(**state["document"]))
@@ -97,27 +106,56 @@ def document_runner(store: RunStore) -> WorkflowRunner[DocumentState]:
 
     tools = {
         "classify": WorkflowTool("classify", classify),
-        "summarize": WorkflowTool("summarize", lambda state, key: {
-            **state, "summary": state["document"]["text"].split(".", 1)[0].strip(),
-        }),
-        "publish": WorkflowTool("publish", lambda state, key: {
-            **state, "disposition": "published",
-        }, external_effect=True),
-        "reject": WorkflowTool("reject", lambda state, key: {
-            **state, "disposition": "rejected",
-        }),
+        "summarize": WorkflowTool(
+            "summarize",
+            lambda state, key: {
+                **state,
+                "summary": state["document"]["text"].split(".", 1)[0].strip(),
+            },
+        ),
+        "publish": WorkflowTool(
+            "publish",
+            lambda state, key: {
+                **state,
+                "disposition": "published",
+            },
+            external_effect=True,
+        ),
+        "reject": WorkflowTool(
+            "reject",
+            lambda state, key: {
+                **state,
+                "disposition": "rejected",
+            },
+        ),
     }
-    review = WorkflowDefinition("review-v1", (
-        Step("summarize", "summarize", "publish"), Step("publish", "publish"),
-    ), "summarize")
-    definition = WorkflowDefinition("document-review-v1", (
-        Step("classify", "classify", "route"),
-        Branch("route", lambda state: "review" if state["matched_rules"] else "reject",
-               ("review", "reject")),
-        Subworkflow("review", review), Step("reject", "reject"),
-    ), "classify")
+    review = WorkflowDefinition(
+        "review-v1",
+        (
+            Step("summarize", "summarize", "publish"),
+            Step("publish", "publish"),
+        ),
+        "summarize",
+    )
+    definition = WorkflowDefinition(
+        "document-review-v1",
+        (
+            Step("classify", "classify", "route"),
+            Branch(
+                "route",
+                lambda state: "review" if state["matched_rules"] else "reject",
+                ("review", "reject"),
+            ),
+            Subworkflow("review", review),
+            Step("reject", "reject"),
+        ),
+        "classify",
+    )
     return WorkflowRunner(
-        tools, store, definition=definition, policies={"publish": ActionPolicy.APPROVAL},
+        tools,
+        store,
+        definition=definition,
+        policies={"publish": ActionPolicy.APPROVAL},
         max_steps=4,
     )
 
@@ -126,9 +164,13 @@ def evaluate_document(case: EvaluationCase, result: RunResult[DocumentState]) ->
     if result.status != "completed":
         return EvaluationResult(case.case_id, "failed")
     observed = {name: result.state[name] for name in ("disposition", "matched_rules")}
-    return EvaluationResult(case.case_id, "completed", metrics={
-        "state_valid": float(observed == case.reference),
-    })
+    return EvaluationResult(
+        case.case_id,
+        "completed",
+        metrics={
+            "state_valid": float(observed == case.reference),
+        },
+    )
 
 
 def run_demo(directory: str | Path) -> BenchmarkReport:
@@ -144,15 +186,27 @@ def run_demo(directory: str | Path) -> BenchmarkReport:
         return result
 
     cases = (
-        EvaluationCase("review", {"number": "memo-1", "text": "Privacy review. Local example."},
-                       {"disposition": "published", "matched_rules": ["security"]}, True),
-        EvaluationCase("reject", {"number": "memo-2", "text": "Lunch menu."},
-                       {"disposition": "rejected", "matched_rules": []}, True),
+        EvaluationCase(
+            "review",
+            {"number": "memo-1", "text": "Privacy review. Local example."},
+            {"disposition": "published", "matched_rules": ["security"]},
+            True,
+        ),
+        EvaluationCase(
+            "reject",
+            {"number": "memo-2", "text": "Lunch menu."},
+            {"disposition": "rejected", "matched_rules": []},
+            True,
+        ),
     )
     return BenchmarkRunner(
-        SQLiteBenchmarkStore(directory / "benchmark.sqlite3"), dataset_id="documents-v1",
-        workflow_id="document-review-v1", evaluator_id="document-state-v1",
-        execute=execute, evaluate=evaluate_document, aggregate=state_metrics,
+        SQLiteBenchmarkStore(directory / "benchmark.sqlite3"),
+        dataset_id="documents-v1",
+        workflow_id="document-review-v1",
+        evaluator_id="document-state-v1",
+        execute=execute,
+        evaluate=evaluate_document,
+        aggregate=state_metrics,
     ).run("document-demo", cases, {"local": {}})
 
 
