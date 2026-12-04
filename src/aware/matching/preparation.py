@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
+from typing import cast
 
 from aware.matching.contracts import (
     ComponentRequirements,
@@ -84,7 +85,7 @@ class BuilderPreparation:
             provenance=PreparationProvenance("catalogue"),
         )
         for builder in self._selected(requirements, "catalogue"):
-            result = _prepared(builder.catalogue(catalogue, context))
+            result = _prepared(cast("Callable[..., object]", builder.catalogue)(catalogue, context))
             representations = {
                 **context.representations,
                 builder.requirement.identity: result.value,
@@ -112,7 +113,7 @@ class BuilderPreparation:
             for query in queries
         )
         for builder in self._selected(requirements, "batch_query"):
-            results = builder.batch_query(contexts, catalogue)
+            results = cast("Callable[..., object]", builder.batch_query)(contexts, catalogue)
             if isinstance(results, (str, bytes)) or not isinstance(results, Sequence):
                 raise TypeError(
                     f"batch builder {builder.requirement.name!r} must return a sequence"
@@ -136,7 +137,7 @@ class BuilderPreparation:
     ) -> PreparedQueryContext:
         context = replace(query, provenance=replace(query.provenance, lifecycle="query"))
         for builder in self._selected(requirements, "query"):
-            result = _prepared(builder.query(context, catalogue))
+            result = _prepared(cast("Callable[..., object]", builder.query)(context, catalogue))
             context = _with_query_representation(context, builder.requirement, result, "query")
         return context
 

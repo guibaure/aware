@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import cast
 
 
 @dataclass(frozen=True)
@@ -104,9 +105,10 @@ def state_metrics(
     by_case = {row.case_id: row for row in results}
     if len(by_case) != len(results) or set(by_case) != {case.case_id for case in cases}:
         raise ValueError("state results must cover each case exactly once")
+    reference_available = sum(case.reference_available for case in cases)
     metrics: dict[str, int | float | None] = {
         "cases": len(cases),
-        "reference_available": sum(case.reference_available for case in cases),
+        "reference_available": reference_available,
         "reference_missing": sum(not case.reference_available for case in cases),
     }
     for status in ("completed", "abstained", "rejected", "empty", "failed"):
@@ -117,7 +119,7 @@ def state_metrics(
             for case in cases
             if case.reference_available
         ),
-        metrics["reference_available"],
+        reference_available,
     )
     names = {name for row in results for name in row.metrics}
     for name in names:
@@ -160,15 +162,12 @@ def binary_comparison(pairs: Sequence[CasePair]) -> dict[str, object]:
     left_correct = sum(a.prediction == case.reference for case, a, _ in paired)
     right_correct = sum(b.prediction == case.reference for case, _, b in paired)
     probabilities = [
-        (case, a, b)
+        (int(cast(bool, case.reference)), a.probability, b.probability)
         for case, a, b in paired
         if a.probability is not None and b.probability is not None
     ]
     brier_change = ratio(
-        sum(
-            (b.probability - int(case.reference)) ** 2 - (a.probability - int(case.reference)) ** 2
-            for case, a, b in probabilities
-        ),
+        sum((right - label) ** 2 - (left - label) ** 2 for label, left, right in probabilities),
         len(probabilities),
     )
     return {
@@ -202,11 +201,11 @@ def identifier_set_comparison(pairs: Sequence[CasePair]) -> dict[str, object]:
         "right": {"expected": 0, "proposed": 0, "correct": 0},
     }
     for case, a, b in paired:
-        reference = set(case.reference)
+        reference = set(cast("Iterable[object]", case.reference))
         if any(not isinstance(value, str) or not value for value in reference):
             raise ValueError("paired identifier labels must be nonempty strings")
         for side, row in (("left", a), ("right", b)):
-            prediction = set(row.prediction)
+            prediction = set(cast("Iterable[object]", row.prediction))
             if any(not isinstance(value, str) or not value for value in prediction):
                 raise ValueError("paired identifier predictions must be nonempty strings")
             totals[side]["expected"] += len(reference)

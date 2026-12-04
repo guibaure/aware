@@ -154,7 +154,7 @@ class FusionRetriever:
         catalogue: PreparedCatalogueContext,
     ) -> CandidateBatch:
         generated = {}
-        snapshots = []
+        snapshots: list[StageSnapshot] = []
         for name, child in self.children.items():
             try:
                 batch = child.retrieve(query, catalogue)
