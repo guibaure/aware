@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any, cast
 
 from aware.benchmark import BenchmarkReport, BenchmarkRunner
 from aware.evaluation import EvaluationCase, EvaluationResult, binary_metrics
@@ -66,7 +67,7 @@ def director_case(
 
 def evaluate_director_label(case: EvaluationCase, output: dict[str, object]) -> EvaluationResult:
     return EvaluationResult(
-        case.case_id, "completed", output["decision"] == "oui", output["probability"]
+        case.case_id, "completed", output["decision"] == "oui", cast(float, output["probability"])
     )
 
 
@@ -76,7 +77,7 @@ def run_campaign(
     cases: tuple[EvaluationCase, ...],
     predict_requirements: Callable[[str, tuple[str, ...], str], float],
 ) -> BenchmarkReport:
-    def execute(config: dict[str, float], value: dict[str, object]) -> dict[str, object]:
+    def execute(config: dict[str, float], value: dict[str, Any]) -> dict[str, object]:
         return assess_casting(
             CastingBrief(**value["brief"]),
             CastingProfile(**value["profile"]),

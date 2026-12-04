@@ -5,6 +5,7 @@ import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from typing import Any, cast
 
 from aware.evaluation import CasePair, EvaluationCase, EvaluationResult
 from aware.evaluation import metric_delta as metric_delta
@@ -56,12 +57,20 @@ def compare_baseline(
     return {
         config: {
             metric: metric_delta(
-                baseline.metrics[config].get(metric), candidate.metrics[config].get(metric)
+                cast("float | None", baseline.metrics[config].get(metric)),
+                cast("float | None", candidate.metrics[config].get(metric)),
             )
             for metric in metrics
         }
         for config in shared
     }
+
+
+def _meets(value: object, limit: float, *, at_least: bool) -> bool:
+    if type(value) not in (int, float):
+        return False
+    number = cast(float, value)
+    return math.isfinite(number) and (number >= limit if at_least else number <= limit)
 
 
 def validate_predeployment(
@@ -83,16 +92,8 @@ def validate_predeployment(
     rows = {}
     for config, metrics in report.metrics.items():
         passed = all(
-            type(metrics.get(name)) in (int, float)
-            and math.isfinite(metrics[name])
-            and metrics[name] >= limit
-            for name, limit in lower.items()
-        ) and all(
-            type(metrics.get(name)) in (int, float)
-            and math.isfinite(metrics[name])
-            and metrics[name] <= limit
-            for name, limit in upper.items()
-        )
+            _meets(metrics.get(name), limit, at_least=True) for name, limit in lower.items()
+        ) and all(_meets(metrics.get(name), limit, at_least=False) for name, limit in upper.items())
         rows[config] = passed
     return {"passed": bool(rows) and all(rows.values()), "configurations": rows}
 
@@ -105,12 +106,12 @@ class BenchmarkRunner:
         dataset_id: str,
         workflow_id: str,
         evaluator_id: str,
-        execute: Callable[[object, object], object],
-        evaluate: Callable[[EvaluationCase, object], EvaluationResult],
+        execute: Callable[[Any, Any], object],
+        evaluate: Callable[[EvaluationCase, Any], EvaluationResult],
         aggregate: Callable[
             [Sequence[EvaluationCase], Sequence[EvaluationResult]], Mapping[str, object]
         ],
-        codec: WorkflowCodec | None = None,
+        codec: WorkflowCodec[Any] | None = None,
     ):
         if not all((dataset_id, workflow_id, evaluator_id)):
             raise ValueError("dataset, workflow, and evaluator identities are required")
@@ -189,7 +190,7 @@ class BenchmarkRunner:
                         raise RuntimeError(
                             f"uncertain benchmark execution: {campaign_id}/{name}/{case.case_id}"
                         )
-                    payload = self.codec.decode(stored.result)
+                    payload = self.codec.decode(cast(str, stored.result))
                     row = EvaluationResult(**payload)
                 else:
                     try:
