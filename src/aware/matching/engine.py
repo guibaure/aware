@@ -54,7 +54,9 @@ class ComponentRegistry:
         try:
             component = factory(selection.parameters)
         except Exception as exc:
-            raise ValueError(f"cannot configure {kind} component {selection.name!r}: {exc}") from exc
+            raise ValueError(
+                f"cannot configure {kind} component {selection.name!r}: {exc}"
+            ) from exc
         if kind == "preparation":
             methods = (
                 "query_id",
@@ -86,9 +88,7 @@ class Pipeline:
         self.spec = spec
         self.preparation: Preparation = registry.build("preparation", spec.preparation)
         self.retriever = registry.build("retriever", spec.retriever)
-        self.matcher = (
-            registry.build("matcher", spec.matcher) if spec.matcher is not None else None
-        )
+        self.matcher = registry.build("matcher", spec.matcher) if spec.matcher is not None else None
         self.reranker = (
             registry.build("reranker", spec.reranker) if spec.reranker is not None else None
         )
@@ -113,9 +113,7 @@ class Pipeline:
         batch = self.run_batch(catalogue, (query,))
         return batch.results[0]
 
-    def run_batch(
-        self, catalogue: object, queries: Sequence[object]
-    ) -> PipelineBatchResult:
+    def run_batch(self, catalogue: object, queries: Sequence[object]) -> PipelineBatchResult:
         raw_queries = tuple(queries)
         if not raw_queries:
             return PipelineBatchResult(())
@@ -143,8 +141,7 @@ class Pipeline:
             message = _error_message(exc)
             return PipelineBatchResult(
                 tuple(
-                    _failed_result(query_id, "prepare_catalogue", message)
-                    for query_id in query_ids
+                    _failed_result(query_id, "prepare_catalogue", message) for query_id in query_ids
                 ),
                 preparation_timings,
             )
@@ -168,10 +165,7 @@ class Pipeline:
             preparation_timings["batch"] = time.perf_counter() - started
             message = _error_message(exc)
             return PipelineBatchResult(
-                tuple(
-                    _failed_result(query_id, "prepare_batch", message)
-                    for query_id in query_ids
-                ),
+                tuple(_failed_result(query_id, "prepare_batch", message) for query_id in query_ids),
                 preparation_timings,
             )
         preparation_timings["batch"] = time.perf_counter() - started
@@ -228,14 +222,17 @@ class Pipeline:
                 "retrieval",
                 _error_message(exc),
                 timings=timings,
-                snapshots=tuple(StageSnapshot(
-                    f"retrieval.{snapshot.path}", snapshot.outcome, snapshot.candidate_ids,
-                ) for snapshot in getattr(exc, "snapshots", ())),
+                snapshots=tuple(
+                    StageSnapshot(
+                        f"retrieval.{snapshot.path}",
+                        snapshot.outcome,
+                        snapshot.candidate_ids,
+                    )
+                    for snapshot in getattr(exc, "snapshots", ())
+                ),
             )
 
-        retrieval_outcome = (
-            StageOutcome.COMPLETED if retrieval.candidates else StageOutcome.EMPTY
-        )
+        retrieval_outcome = StageOutcome.COMPLETED if retrieval.candidates else StageOutcome.EMPTY
         if not retrieval.candidates:
             empty_match = MatchResult(retrieval, outcome=StageOutcome.EMPTY)
             empty_rerank = RerankResult(outcome=StageOutcome.EMPTY)
@@ -365,9 +362,7 @@ class Pipeline:
                 _error_message(exc),
                 retrieval=retrieval,
                 matching=matching,
-                reranking=RerankResult(
-                    outcome=StageOutcome.FAILED, error=_error_message(exc)
-                ),
+                reranking=RerankResult(outcome=StageOutcome.FAILED, error=_error_message(exc)),
                 candidates=current,
                 timings=timings,
             )
@@ -393,11 +388,14 @@ def _require_representations(
     requirements: Sequence[RepresentationRequirement],
     lifecycle: str,
 ) -> None:
-    missing = [requirement.name for requirement in requirements
-               if requirement.identity not in available]
+    missing = [
+        requirement.name for requirement in requirements if requirement.identity not in available
+    ]
     if missing:
         names = ", ".join(sorted(set(missing)))
-        raise ValueError(f"{lifecycle} preparation did not provide required representations: {names}")
+        raise ValueError(
+            f"{lifecycle} preparation did not provide required representations: {names}"
+        )
 
 
 def _validate_batch_contexts(
@@ -416,9 +414,7 @@ def _validate_batch_contexts(
             raise ValueError("prepare_batch must report the batch lifecycle")
 
 
-def _normalise_match_result(
-    incoming: CandidateBatch, result: MatchResult
-) -> MatchResult:
+def _normalise_match_result(incoming: CandidateBatch, result: MatchResult) -> MatchResult:
     if result.outcome in {StageOutcome.FAILED, StageOutcome.SKIPPED}:
         return replace(result, candidates=incoming)
     returned = result.candidates
@@ -446,7 +442,10 @@ def _normalise_rerank(incoming: CandidateBatch, result: RerankResult) -> Candida
     unknown = set(result.ordered_ids) - set(incoming_ids)
     if unknown:
         raise ValueError(f"reranker introduced candidate {sorted(unknown)[0]!r}")
-    ordered_ids = (*result.ordered_ids, *(key for key in incoming_ids if key not in result.ordered_ids))
+    ordered_ids = (
+        *result.ordered_ids,
+        *(key for key in incoming_ids if key not in result.ordered_ids),
+    )
     by_id = {candidate.catalogue_id: candidate for candidate in incoming.candidates}
     return CandidateBatch(
         tuple(by_id[key] for key in ordered_ids),
@@ -477,8 +476,13 @@ def _failed_result(
     return PipelineResult(
         query_id,
         retrieval,
-        (StageOutcome.SKIPPED if stage in {"prepare_catalogue", "prepare_batch", "prepare_query"}
-         else StageOutcome.FAILED if stage == "retrieval" else StageOutcome.COMPLETED),
+        (
+            StageOutcome.SKIPPED
+            if stage in {"prepare_catalogue", "prepare_batch", "prepare_query"}
+            else StageOutcome.FAILED
+            if stage == "retrieval"
+            else StageOutcome.COMPLETED
+        ),
         matching,
         reranking,
         candidates or retrieval,

@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from threading import Barrier
 
 import pytest
+
 from aware import (
     ActionPolicy,
     CampaignRecord,
@@ -92,7 +93,10 @@ def test_custom_state_codec_and_memory_checkpoint_survive_runner_restart():
     definition = WorkflowDefinition("count", (Step("count", "increment"),), "count")
     tools = {"increment": WorkflowTool("increment", lambda state, key: State(state.count + 1))}
     first = WorkflowRunner[State](
-        tools, store, definition=definition, codec=Codec(),
+        tools,
+        store,
+        definition=definition,
+        codec=Codec(),
         policies={"increment": ActionPolicy.APPROVAL},
     ).start(State(2))
     assert first.status == "awaiting_approval"
@@ -116,14 +120,19 @@ def test_benchmark_memory_store_resumes_and_resolves_without_sqlite():
 
     def runner():
         return BenchmarkRunner(
-            store, dataset_id="data", workflow_id="workflow", evaluator_id="binary-v1",
-            execute=execute, evaluate=lambda case, output: EvaluationResult(
-                case.case_id, "completed", output
-            ), aggregate=binary_metrics,
+            store,
+            dataset_id="data",
+            workflow_id="workflow",
+            evaluator_id="binary-v1",
+            execute=execute,
+            evaluate=lambda case, output: EvaluationResult(case.case_id, "completed", output),
+            aggregate=binary_metrics,
         )
 
-    cases = (EvaluationCase("one", "first", True, True),
-             EvaluationCase("two", "second", False, True))
+    cases = (
+        EvaluationCase("one", "first", True, True),
+        EvaluationCase("two", "second", False, True),
+    )
     with pytest.raises(KeyboardInterrupt):
         runner().run("campaign", cases, {"config": {}})
     with pytest.raises(RuntimeError, match="uncertain"):
@@ -138,12 +147,23 @@ def test_benchmark_memory_store_resumes_and_resolves_without_sqlite():
 
 def test_sqlite_checkpoint_and_event_are_one_transaction(tmp_path):
     store = SQLiteRunStore(tmp_path / "runs.sqlite3")
-    row = dict(run_id="run", workflow_id="workflow", status="ready", state="0", step_count=0,
-               next_step="first", pending_tool=None, approved=0, error="")
+    row = dict(
+        run_id="run",
+        workflow_id="workflow",
+        status="ready",
+        state="0",
+        step_count=0,
+        next_step="first",
+        pending_tool=None,
+        approved=0,
+        error="",
+    )
     store.create(row)
     with sqlite3.connect(store.path) as connection:
-        connection.execute("CREATE TRIGGER reject_event BEFORE INSERT ON events "
-                           "BEGIN SELECT RAISE(ABORT, 'event unavailable'); END")
+        connection.execute(
+            "CREATE TRIGGER reject_event BEFORE INSERT ON events "
+            "BEGIN SELECT RAISE(ABORT, 'event unavailable'); END"
+        )
     with pytest.raises(sqlite3.IntegrityError, match="event unavailable"):
         store.save({**row, "state": "1", "step_count": 1}, event=("increment", "completed"))
     assert store.load("run") == row

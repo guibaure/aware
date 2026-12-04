@@ -95,3 +95,11 @@
 *.tdb
 *.DS_Store
 __pycache__/
+
+# Python environments, tool caches, and build output
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+/dist/

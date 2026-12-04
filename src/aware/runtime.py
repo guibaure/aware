@@ -46,10 +46,15 @@ class WorkflowRunner(Generic[State]):
 
     def start(self, state: State, *, run_id: str | None = None) -> RunResult[State]:
         row: RunRecord = {
-            "run_id": run_id or uuid.uuid4().hex, "workflow_id": self.identity,
-            "status": "ready", "state": self.codec.encode(state), "step_count": 0,
+            "run_id": run_id or uuid.uuid4().hex,
+            "workflow_id": self.identity,
+            "status": "ready",
+            "state": self.codec.encode(state),
+            "step_count": 0,
             "next_step": self.start_step,
-            "pending_tool": None, "approved": 0, "error": "",
+            "pending_tool": None,
+            "approved": 0,
+            "error": "",
         }
         self.store.create(row)
         return self._advance(row)
@@ -80,7 +85,9 @@ class WorkflowRunner(Generic[State]):
             if resolution == "completed":
                 if completed_state is _UNSET:
                     raise ValueError("completed resolution requires the resulting state")
-                self._complete(row, row["pending_tool"], cast(State, completed_state), "resolved_completed")
+                self._complete(
+                    row, row["pending_tool"], cast(State, completed_state), "resolved_completed"
+                )
                 return self._advance(row) if row["status"] == "ready" else self._result(row)
             if resolution != "retry":
                 raise ValueError("resolution must be retry or completed")
@@ -151,15 +158,21 @@ class WorkflowRunner(Generic[State]):
             try:
                 state = tool.run(self.codec.decode(row["state"]), key)
             except Exception as exc:
-                row.update(status="uncertain" if tool.external_effect else "failed",
-                           pending_tool=tool_name, error=f"{type(exc).__name__}: {exc}")
+                row.update(
+                    status="uncertain" if tool.external_effect else "failed",
+                    pending_tool=tool_name,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
                 self.store.save(row, event=(tool_name, row["status"]))
                 return self._result(row)
             try:
                 self._complete(row, tool_name, state, "completed")
             except (TypeError, ValueError) as exc:
-                row.update(status="uncertain" if tool.external_effect else "failed",
-                           pending_tool=tool_name, error=f"cannot persist tool result: {exc}")
+                row.update(
+                    status="uncertain" if tool.external_effect else "failed",
+                    pending_tool=tool_name,
+                    error=f"cannot persist tool result: {exc}",
+                )
                 self.store.save(row, event=(tool_name, row["status"]))
                 return self._result(row)
             if row["status"] == "completed":
@@ -185,8 +198,13 @@ class WorkflowRunner(Generic[State]):
         encoded = self.codec.encode(state)
         next_step = self.steps[row["next_step"]].next_step if self.definition else None
         row.update(
-            status="ready", state=encoded, step_count=row["step_count"] + 1,
-            next_step=next_step, pending_tool=None, approved=0, error="",
+            status="ready",
+            state=encoded,
+            step_count=row["step_count"] + 1,
+            next_step=next_step,
+            pending_tool=None,
+            approved=0,
+            error="",
         )
         self.store.save(row, event=(tool_name, outcome))
         if self.definition and next_step is None:
@@ -196,7 +214,11 @@ class WorkflowRunner(Generic[State]):
 
     def _result(self, row: RunRecord) -> RunResult[State]:
         return RunResult(
-            row["run_id"], row["status"], self.codec.decode(row["state"]),
-            row["step_count"], row["pending_tool"], row["error"],
+            row["run_id"],
+            row["status"],
+            self.codec.decode(row["state"]),
+            row["step_count"],
+            row["pending_tool"],
+            row["error"],
             self.store.events(row["run_id"]),
         )

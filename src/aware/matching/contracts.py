@@ -113,7 +113,9 @@ class PreparedCatalogueContext:
         try:
             return self.representations[requirement.identity]
         except KeyError as exc:
-            raise ValueError(f"missing prepared catalogue representation: {requirement.name}") from exc
+            raise ValueError(
+                f"missing prepared catalogue representation: {requirement.name}"
+            ) from exc
 
 
 @dataclass(frozen=True)
@@ -121,7 +123,9 @@ class PreparedQueryContext:
     query_id: str
     source: object
     representations: Mapping[str, object] = field(default_factory=dict)
-    provenance: PreparationProvenance = field(default_factory=lambda: PreparationProvenance("query"))
+    provenance: PreparationProvenance = field(
+        default_factory=lambda: PreparationProvenance("query")
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.query_id, str) or not self.query_id.strip():
@@ -230,14 +234,27 @@ class StageSnapshot:
             raise ValueError("stage snapshot requires a dotted path")
         if self.candidate_ids is not None:
             ids = tuple(self.candidate_ids)
-            if not all(isinstance(value, str) and value for value in ids) or len(ids) != len(set(ids)):
+            if not all(isinstance(value, str) and value for value in ids) or len(ids) != len(
+                set(ids)
+            ):
                 raise ValueError("stage snapshot requires distinct non-empty candidate identities")
             object.__setattr__(self, "candidate_ids", ids)
-        if self.outcome in {StageOutcome.SKIPPED, StageOutcome.FAILED} and self.candidate_ids is not None:
+        if (
+            self.outcome in {StageOutcome.SKIPPED, StageOutcome.FAILED}
+            and self.candidate_ids is not None
+        ):
             raise ValueError("skipped and failed stages have unavailable candidate identities")
-        if self.outcome not in {StageOutcome.SKIPPED, StageOutcome.FAILED} and self.candidate_ids is None:
-            raise ValueError("observed stages require candidate identities, including an empty tuple")
-        if self.outcome in {StageOutcome.EMPTY, StageOutcome.REJECTED, StageOutcome.ABSTAINED} and self.candidate_ids:
+        if (
+            self.outcome not in {StageOutcome.SKIPPED, StageOutcome.FAILED}
+            and self.candidate_ids is None
+        ):
+            raise ValueError(
+                "observed stages require candidate identities, including an empty tuple"
+            )
+        if (
+            self.outcome in {StageOutcome.EMPTY, StageOutcome.REJECTED, StageOutcome.ABSTAINED}
+            and self.candidate_ids
+        ):
             raise ValueError("empty, rejected, and abstained stages cannot contain candidates")
 
 
@@ -294,24 +311,34 @@ class PipelineResult:
     stage_snapshots: tuple[StageSnapshot, ...] = ()
 
     def __init__(
-        self, query_id: str, retrieval: CandidateBatch | None = None,
+        self,
+        query_id: str,
+        retrieval: CandidateBatch | None = None,
         retrieval_outcome: StageOutcome = StageOutcome.SKIPPED,
-        matching: MatchResult | None = None, reranking: RerankResult | None = None,
+        matching: MatchResult | None = None,
+        reranking: RerankResult | None = None,
         candidates: CandidateBatch | None = None,
         outcome: PipelineOutcome = PipelineOutcome.EXECUTION_FAILED,
         diagnostics: Mapping[str, object] | None = None,
-        timings: Mapping[str, float] | None = None, failure_stage: str = "", error: str = "",
+        timings: Mapping[str, float] | None = None,
+        failure_stage: str = "",
+        error: str = "",
         stage_snapshots: tuple[StageSnapshot, ...] = (),
     ) -> None:
         batch = retrieval if retrieval is not None else CandidateBatch()
         values = {
             "query_id": query_id,
-            "retrieval": batch, "retrieval_outcome": retrieval_outcome,
+            "retrieval": batch,
+            "retrieval_outcome": retrieval_outcome,
             "matching": matching if matching is not None else MatchResult(batch),
             "reranking": reranking if reranking is not None else RerankResult(),
             "candidates": candidates if candidates is not None else batch,
-            "outcome": outcome, "diagnostics": diagnostics or {}, "timings": timings or {},
-            "failure_stage": failure_stage, "error": error, "stage_snapshots": stage_snapshots,
+            "outcome": outcome,
+            "diagnostics": diagnostics or {},
+            "timings": timings or {},
+            "failure_stage": failure_stage,
+            "error": error,
+            "stage_snapshots": stage_snapshots,
         }
         for name, value in values.items():
             object.__setattr__(self, name, value)
@@ -325,22 +352,39 @@ class PipelineResult:
             raise ValueError("pipeline timings must be finite and non-negative")
         object.__setattr__(self, "diagnostics", _readonly(self.diagnostics))
         object.__setattr__(self, "timings", _readonly(timings))
-        snapshots = list(self.stage_snapshots or (
-            StageSnapshot(f"retrieval.{snapshot.path}", snapshot.outcome, snapshot.candidate_ids)
-            for snapshot in self.retrieval.snapshots
-        ))
+        snapshots = list(
+            self.stage_snapshots
+            or (
+                StageSnapshot(
+                    f"retrieval.{snapshot.path}", snapshot.outcome, snapshot.candidate_ids
+                )
+                for snapshot in self.retrieval.snapshots
+            )
+        )
         if not any(snapshot.path == "retrieval" for snapshot in snapshots):
-            observed = self.failure_stage not in {"prepare_catalogue", "prepare_batch", "prepare_query", "retrieval"}
-            snapshots.append(StageSnapshot(
-                "retrieval", self.retrieval_outcome,
-                self.retrieval.identities if observed else None,
-            ))
+            observed = self.failure_stage not in {
+                "prepare_catalogue",
+                "prepare_batch",
+                "prepare_query",
+                "retrieval",
+            }
+            snapshots.append(
+                StageSnapshot(
+                    "retrieval",
+                    self.retrieval_outcome,
+                    self.retrieval.identities if observed else None,
+                )
+            )
         for snapshot in self.matching.diagnostics.get("stage_snapshots", ()):
             if not isinstance(snapshot, StageSnapshot):
                 raise ValueError("matching stage snapshots must be StageSnapshot values")
-            snapshots.append(StageSnapshot(
-                f"matching.{snapshot.path}", snapshot.outcome, snapshot.candidate_ids,
-            ))
+            snapshots.append(
+                StageSnapshot(
+                    f"matching.{snapshot.path}",
+                    snapshot.outcome,
+                    snapshot.candidate_ids,
+                )
+            )
         for path, stage, ids in (
             ("matching", self.matching.outcome, self.matching.candidates.identities),
             ("reranking", self.reranking.outcome, self.candidates.identities),
@@ -348,12 +392,16 @@ class PipelineResult:
             if not any(snapshot.path == path for snapshot in snapshots):
                 skipped_after_empty = self.outcome == PipelineOutcome.EMPTY_RETRIEVAL
                 snapshot_outcome = StageOutcome.SKIPPED if skipped_after_empty else stage
-                snapshots.append(StageSnapshot(
-                    path, snapshot_outcome,
-                    None if snapshot_outcome in {StageOutcome.SKIPPED, StageOutcome.FAILED} or
-                    (path == "reranking" and self.outcome == PipelineOutcome.MATCH_REJECTED)
-                    else ids,
-                ))
+                snapshots.append(
+                    StageSnapshot(
+                        path,
+                        snapshot_outcome,
+                        None
+                        if snapshot_outcome in {StageOutcome.SKIPPED, StageOutcome.FAILED}
+                        or (path == "reranking" and self.outcome == PipelineOutcome.MATCH_REJECTED)
+                        else ids,
+                    )
+                )
         if len({snapshot.path for snapshot in snapshots}) != len(snapshots):
             raise ValueError("pipeline stage snapshot paths must be unique")
         object.__setattr__(self, "stage_snapshots", tuple(snapshots))

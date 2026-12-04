@@ -25,7 +25,10 @@ class BenchmarkReport:
 
 
 def paired_comparison(
-    report: BenchmarkReport, left: str, right: str, *,
+    report: BenchmarkReport,
+    left: str,
+    right: str,
+    *,
     compare: Callable[[Sequence[CasePair]], Mapping[str, object]],
 ) -> Mapping[str, object]:
     if left not in report.results or right not in report.results:
@@ -50,14 +53,20 @@ def compare_baseline(
     shared = sorted(candidate.metrics.keys() & baseline.metrics.keys())
     if not shared:
         raise ValueError("baseline and candidate have no shared configurations")
-    return {config: {
-        metric: metric_delta(baseline.metrics[config].get(metric), candidate.metrics[config].get(metric))
-        for metric in metrics
-    } for config in shared}
+    return {
+        config: {
+            metric: metric_delta(
+                baseline.metrics[config].get(metric), candidate.metrics[config].get(metric)
+            )
+            for metric in metrics
+        }
+        for config in shared
+    }
 
 
 def validate_predeployment(
-    report: BenchmarkReport, *,
+    report: BenchmarkReport,
+    *,
     minimum: Mapping[str, float] | None = None,
     maximum: Mapping[str, float] | None = None,
 ) -> dict[str, object]:
@@ -65,16 +74,23 @@ def validate_predeployment(
     upper = dict(maximum or {})
     if not lower and not upper:
         raise ValueError("predeployment validation requires an explicit nonempty policy")
-    if any(not name or type(limit) not in (int, float) or not math.isfinite(limit)
-           for bounds in (lower, upper) for name, limit in bounds.items()):
+    if any(
+        not name or type(limit) not in (int, float) or not math.isfinite(limit)
+        for bounds in (lower, upper)
+        for name, limit in bounds.items()
+    ):
         raise ValueError("metric bounds require names and finite numeric limits")
     rows = {}
     for config, metrics in report.metrics.items():
         passed = all(
-            type(metrics.get(name)) in (int, float) and math.isfinite(metrics[name]) and metrics[name] >= limit
+            type(metrics.get(name)) in (int, float)
+            and math.isfinite(metrics[name])
+            and metrics[name] >= limit
             for name, limit in lower.items()
         ) and all(
-            type(metrics.get(name)) in (int, float) and math.isfinite(metrics[name]) and metrics[name] <= limit
+            type(metrics.get(name)) in (int, float)
+            and math.isfinite(metrics[name])
+            and metrics[name] <= limit
             for name, limit in upper.items()
         )
         rows[config] = passed
@@ -83,10 +99,17 @@ def validate_predeployment(
 
 class BenchmarkRunner:
     def __init__(
-        self, store: BenchmarkStore, *, dataset_id: str, workflow_id: str, evaluator_id: str,
+        self,
+        store: BenchmarkStore,
+        *,
+        dataset_id: str,
+        workflow_id: str,
+        evaluator_id: str,
         execute: Callable[[object, object], object],
         evaluate: Callable[[EvaluationCase, object], EvaluationResult],
-        aggregate: Callable[[Sequence[EvaluationCase], Sequence[EvaluationResult]], Mapping[str, object]],
+        aggregate: Callable[
+            [Sequence[EvaluationCase], Sequence[EvaluationResult]], Mapping[str, object]
+        ],
         codec: WorkflowCodec | None = None,
     ):
         if not all((dataset_id, workflow_id, evaluator_id)):
@@ -101,38 +124,61 @@ class BenchmarkRunner:
         self.aggregate = aggregate
 
     def resolve_uncertain(
-        self, campaign_id: str, configuration: str, case_id: str, *,
-        result: EvaluationResult | None = None, retry: bool = False,
+        self,
+        campaign_id: str,
+        configuration: str,
+        case_id: str,
+        *,
+        result: EvaluationResult | None = None,
+        retry: bool = False,
     ) -> None:
         if (result is None) == (not retry):
             raise ValueError("provide either a verified result or an explicit retry")
         if result is not None and result.case_id != case_id:
             raise ValueError("resolved result must have the same case identity")
         self.store.resolve(
-            campaign_id, configuration, case_id,
+            campaign_id,
+            configuration,
+            case_id,
             result=self.codec.encode(asdict(result)) if result is not None else None,
         )
 
     def run(
-        self, campaign_id: str, cases: Sequence[EvaluationCase],
+        self,
+        campaign_id: str,
+        cases: Sequence[EvaluationCase],
         configurations: Mapping[str, object],
     ) -> BenchmarkReport:
         cases = tuple(cases)
-        if not campaign_id or not configurations or len({case.case_id for case in cases}) != len(cases):
+        if (
+            not campaign_id
+            or not configurations
+            or len({case.case_id for case in cases}) != len(cases)
+        ):
             raise ValueError("campaign requires an identity, configurations, and unique cases")
-        case_fingerprint = hashlib.sha256(self.codec.encode([
-            [case.case_id, case.input, case.reference_available, case.reference]
-            for case in cases
-        ]).encode()).hexdigest()
+        case_fingerprint = hashlib.sha256(
+            self.codec.encode(
+                [
+                    [case.case_id, case.input, case.reference_available, case.reference]
+                    for case in cases
+                ]
+            ).encode()
+        ).hexdigest()
         configuration_ids = {
             name: hashlib.sha256(self.codec.encode(value).encode()).hexdigest()
             for name, value in configurations.items()
         }
         configuration_json = json.dumps(configuration_ids, sort_keys=True)
-        self.store.register(CampaignRecord(
-            campaign_id, self.dataset_id, case_fingerprint,
-            self.workflow_id, self.evaluator_id, configuration_json,
-        ))
+        self.store.register(
+            CampaignRecord(
+                campaign_id,
+                self.dataset_id,
+                case_fingerprint,
+                self.workflow_id,
+                self.evaluator_id,
+                configuration_json,
+            )
+        )
         results = {}
         for name, configuration in configurations.items():
             rows = []
@@ -160,6 +206,13 @@ class BenchmarkRunner:
             results[name] = tuple(rows)
         metrics = {name: self.aggregate(cases, rows) for name, rows in results.items()}
         return BenchmarkReport(
-            campaign_id, self.dataset_id, case_fingerprint, self.workflow_id,
-            self.evaluator_id, configuration_ids, cases, results, metrics,
+            campaign_id,
+            self.dataset_id,
+            case_fingerprint,
+            self.workflow_id,
+            self.evaluator_id,
+            configuration_ids,
+            cases,
+            results,
+            metrics,
         )

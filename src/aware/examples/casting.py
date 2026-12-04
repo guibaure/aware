@@ -29,9 +29,11 @@ class CastingConfig:
 
 
 def assess_casting(
-    brief: CastingBrief, profile: CastingProfile,
+    brief: CastingBrief,
+    profile: CastingProfile,
     predict_requirements: Callable[[str, tuple[str, ...], str], float],
-    *, config: CastingConfig | None = None,
+    *,
+    config: CastingConfig | None = None,
     preference_bonus: Callable[[str, CastingProfile], float] | None = None,
 ) -> dict[str, object]:
     """The predictor receives the free-form requirements and available profile evidence."""
@@ -45,33 +47,49 @@ def assess_casting(
     if not 0 <= bonus <= 1:
         raise ValueError("preference bonus must be between zero and one")
     probability = min(1.0, core + bonus)
-    return {"decision": "oui" if probability >= config.threshold else "non",
-            "probability": probability}
+    return {
+        "decision": "oui" if probability >= config.threshold else "non",
+        "probability": probability,
+    }
 
 
-def director_case(case_id: str, brief: CastingBrief, profile: CastingProfile,
-                  director_label: bool | None) -> EvaluationCase:
-    return EvaluationCase(case_id, {"brief": asdict(brief), "profile": asdict(profile)}, director_label,
-                          reference_available=director_label is not None)
+def director_case(
+    case_id: str, brief: CastingBrief, profile: CastingProfile, director_label: bool | None
+) -> EvaluationCase:
+    return EvaluationCase(
+        case_id,
+        {"brief": asdict(brief), "profile": asdict(profile)},
+        director_label,
+        reference_available=director_label is not None,
+    )
 
 
 def evaluate_director_label(case: EvaluationCase, output: dict[str, object]) -> EvaluationResult:
-    return EvaluationResult(case.case_id, "completed", output["decision"] == "oui",
-                            output["probability"])
+    return EvaluationResult(
+        case.case_id, "completed", output["decision"] == "oui", output["probability"]
+    )
 
 
 def run_campaign(
-    path: str | Path, campaign_id: str, cases: tuple[EvaluationCase, ...],
+    path: str | Path,
+    campaign_id: str,
+    cases: tuple[EvaluationCase, ...],
     predict_requirements: Callable[[str, tuple[str, ...], str], float],
 ) -> BenchmarkReport:
     def execute(config: dict[str, float], value: dict[str, object]) -> dict[str, object]:
         return assess_casting(
-            CastingBrief(**value["brief"]), CastingProfile(**value["profile"]),
-            predict_requirements, config=CastingConfig(**config),
+            CastingBrief(**value["brief"]),
+            CastingProfile(**value["profile"]),
+            predict_requirements,
+            config=CastingConfig(**config),
         )
 
     return BenchmarkRunner(
-        SQLiteBenchmarkStore(path), dataset_id="director-labels-v1", workflow_id="casting-example-v1",
-        evaluator_id="director-binary-v1", execute=execute,
-        evaluate=evaluate_director_label, aggregate=binary_metrics,
+        SQLiteBenchmarkStore(path),
+        dataset_id="director-labels-v1",
+        workflow_id="casting-example-v1",
+        evaluator_id="director-binary-v1",
+        execute=execute,
+        evaluate=evaluate_director_label,
+        aggregate=binary_metrics,
     ).run(campaign_id, cases, {"fixed-threshold": {"threshold": 0.7}})
