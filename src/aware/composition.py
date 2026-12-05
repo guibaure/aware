@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
-from typing import Generic
+from typing import Generic, cast
 
 from aware.contracts import Branch, State, Step, Subworkflow, WorkflowDefinition
 
@@ -73,14 +73,17 @@ def compile_workflow(
             name = entries[name]
         return name
 
+    def required(name: str) -> str:
+        return cast(str, destination(name))
+
     compiled = tuple(
         replace(step, next_step=destination(step.next_step))
         if isinstance(step, Step)
         else replace(
             step,
-            targets={key: destination(value) for key, value in step.targets.items()},
+            targets={key: required(value) for key, value in step.targets.items()},
             exit_step=destination(step.exit_step),
         )
         for step in steps
     )
-    return CompiledWorkflow(destination(definition.start), compiled)
+    return CompiledWorkflow(required(definition.start), compiled)

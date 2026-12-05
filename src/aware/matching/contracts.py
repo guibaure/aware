@@ -3,14 +3,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import Protocol
+from typing import Protocol, cast
 
 
-def _readonly(values: Mapping | None = None) -> Mapping:
+def _readonly(values: Mapping[str, object] | None = None) -> Mapping[str, object]:
     return MappingProxyType(dict(values or {}))
 
 
@@ -375,7 +375,9 @@ class PipelineResult:
                     self.retrieval.identities if observed else None,
                 )
             )
-        for snapshot in self.matching.diagnostics.get("stage_snapshots", ()):
+        for snapshot in cast(
+            "Iterable[object]", self.matching.diagnostics.get("stage_snapshots", ())
+        ):
             if not isinstance(snapshot, StageSnapshot):
                 raise ValueError("matching stage snapshots must be StageSnapshot values")
             snapshots.append(

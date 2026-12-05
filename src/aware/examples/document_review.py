@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 
 from aware import (
     ActionPolicy,
@@ -32,6 +34,8 @@ from aware.matching import (
     Pipeline,
     PipelineOutcome,
     PipelineSpec,
+    PreparedCatalogueContext,
+    PreparedQueryContext,
     RepresentationBuilder,
     RepresentationRequirement,
 )
@@ -58,11 +62,14 @@ def _tokens(text: str) -> frozenset[str]:
 class RuleRetriever:
     requirements = ComponentRequirements(catalogue=(TOKENS,), query=(TOKENS,))
 
-    def retrieve(self, query, catalogue) -> CandidateBatch:
-        words = query.representation(TOKENS)
+    def retrieve(
+        self, query: PreparedQueryContext, catalogue: PreparedCatalogueContext
+    ) -> CandidateBatch:
+        words = cast("frozenset[str]", query.representation(TOKENS))
+        rules = cast("Mapping[str, frozenset[str]]", catalogue.representation(TOKENS))
         candidates = tuple(
             Candidate(key, scores={"overlap": float(len(words & tokens))})
-            for key, tokens in catalogue.representation(TOKENS).items()
+            for key, tokens in rules.items()
             if words & tokens
         )
         return CandidateBatch(candidates)
@@ -74,13 +81,14 @@ def document_pipeline() -> Pipeline:
             RepresentationBuilder(
                 TOKENS,
                 catalogue=lambda source, context: {
-                    key: _tokens(rule.keywords) for key, rule in context.records.items()
+                    key: _tokens(cast(ReviewRule, rule).keywords)
+                    for key, rule in context.records.items()
                 },
-                query=lambda query, catalogue: _tokens(query.source.text),
+                query=lambda query, catalogue: _tokens(cast(Document, query.source).text),
             ),
         ),
-        catalogue_records=lambda source: source,
-        query_id=lambda document: document.number,
+        catalogue_records=lambda source: cast("Mapping[str, object]", source),
+        query_id=lambda document: cast(Document, document).number,
     )
     return Pipeline(
         PipelineSpec("documents", "rules"),
@@ -99,7 +107,7 @@ def document_runner(store: RunStore) -> WorkflowRunner[DocumentState]:
     }
 
     def classify(state: DocumentState, key: str) -> DocumentState:
-        result = pipeline.run(catalogue, Document(**state["document"]))
+        result = pipeline.run(catalogue, Document(**cast("dict[str, str]", state["document"])))
         if result.outcome == PipelineOutcome.EXECUTION_FAILED:
             raise ValueError(result.error)
         return {**state, "matched_rules": list(result.candidates.identities)}
@@ -129,7 +137,7 @@ def document_runner(store: RunStore) -> WorkflowRunner[DocumentState]:
             },
         ),
     }
-    review = WorkflowDefinition(
+    review: WorkflowDefinition[DocumentState] = WorkflowDefinition(
         "review-v1",
         (
             Step("summarize", "summarize", "publish"),
@@ -178,7 +186,7 @@ def run_demo(directory: str | Path) -> BenchmarkReport:
     directory = Path(directory)
     store = SQLiteRunStore(directory / "workflows.sqlite3")
 
-    def execute(configuration, document):
+    def execute(configuration: object, document: object) -> RunResult[DocumentState]:
         runner = document_runner(store)
         result = runner.start({"document": document})
         if result.status == "awaiting_approval":

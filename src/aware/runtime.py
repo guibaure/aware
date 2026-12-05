@@ -7,11 +7,26 @@ from collections.abc import Mapping
 from typing import Generic, cast
 
 from aware.composition import CompiledBranch, compile_workflow
-from aware.contracts import AgentDriver, RunResult, State, WorkflowDefinition, WorkflowTool
+from aware.contracts import (
+    AgentDriver,
+    RunResult,
+    State,
+    Step,
+    WorkflowDefinition,
+    WorkflowTool,
+)
 from aware.policies import ActionPolicy
 from aware.storage import JsonCodec, RunRecord, RunStore, WorkflowCodec
 
 _UNSET = object()
+
+
+def _set(row: RunRecord, **fields: object) -> None:
+    cast("dict[str, object]", row).update(fields)
+
+
+def _pending(row: RunRecord) -> str:
+    return cast(str, row["pending_tool"])
 
 
 class WorkflowRunner(Generic[State]):
@@ -36,7 +51,9 @@ class WorkflowRunner(Generic[State]):
         self.store = store
         self.definition = definition
         self.driver = driver
-        self.identity = definition.identity if definition else driver.identity
+        self.identity = (
+            definition.identity if definition else cast(AgentDriver[State], driver).identity
+        )
         compiled = compile_workflow(definition, self.tools) if definition else None
         self.steps = {step.name: step for step in compiled.steps} if compiled else {}
         self.start_step = compiled.start if compiled else None
@@ -74,11 +91,11 @@ class WorkflowRunner(Generic[State]):
             if approve is None:
                 return self._result(row)
             if not approve:
-                row.update(status="rejected", error="action rejected")
-                self.store.save(row, event=(row["pending_tool"], "rejected"))
+                _set(row, status="rejected", error="action rejected")
+                self.store.save(row, event=(_pending(row), "rejected"))
                 return self._result(row)
-            row.update(status="ready", approved=1, error="")
-            self.store.save(row, event=(row["pending_tool"], "approved"))
+            _set(row, status="ready", approved=1, error="")
+            self.store.save(row, event=(_pending(row), "approved"))
         elif row["status"] == "uncertain":
             if resolution is None:
                 return self._result(row)
@@ -86,13 +103,13 @@ class WorkflowRunner(Generic[State]):
                 if completed_state is _UNSET:
                     raise ValueError("completed resolution requires the resulting state")
                 self._complete(
-                    row, row["pending_tool"], cast(State, completed_state), "resolved_completed"
+                    row, _pending(row), cast(State, completed_state), "resolved_completed"
                 )
                 return self._advance(row) if row["status"] == "ready" else self._result(row)
             if resolution != "retry":
                 raise ValueError("resolution must be retry or completed")
-            row.update(status="ready", error="")
-            self.store.save(row, event=(row["pending_tool"], "retry_authorized"))
+            _set(row, status="ready", error="")
+            self.store.save(row, event=(_pending(row), "retry_authorized"))
         elif approve is not None or resolution is not None:
             raise ValueError("run is not waiting for approval or resolution")
         if row["status"] != "ready":
@@ -113,11 +130,11 @@ class WorkflowRunner(Generic[State]):
                 tool_name = row["pending_tool"]
             else:
                 try:
-                    tool_name = self.driver.choose(
+                    tool_name = cast(AgentDriver[State], self.driver).choose(
                         self.codec.decode(row["state"]), tuple(self.tools)
                     )
                 except Exception as exc:
-                    row.update(status="failed", error=f"driver: {exc}")
+                    _set(row, status="failed", error=f"driver: {exc}")
                     self.store.save(row)
                     return self._result(row)
                 if tool_name is None:
@@ -125,7 +142,7 @@ class WorkflowRunner(Generic[State]):
                     self.store.save(row)
                     return self._result(row)
             if row["step_count"] >= self.max_steps:
-                row.update(status="limit_reached", error="step limit reached")
+                _set(row, status="limit_reached", error="step limit reached")
                 self.store.save(row)
                 return self._result(row)
             if self.definition and isinstance(step, CompiledBranch):
@@ -133,32 +150,34 @@ class WorkflowRunner(Generic[State]):
                 if row["status"] == "failed":
                     return self._result(row)
                 continue
+            tool_name = cast(str, tool_name)
             tool = self.tools.get(tool_name)
             if tool is None:
-                row.update(status="failed", error=f"unknown tool {tool_name!r}")
+                _set(row, status="failed", error=f"unknown tool {tool_name!r}")
                 self.store.save(row)
                 return self._result(row)
             policy = self.policies.get(tool_name)
             if policy is None:
                 policy = ActionPolicy.FORBIDDEN if tool.external_effect else ActionPolicy.AUTOMATIC
             if policy == ActionPolicy.FORBIDDEN:
-                row.update(status="forbidden", pending_tool=tool_name, error="action forbidden")
+                _set(row, status="forbidden", pending_tool=tool_name, error="action forbidden")
                 self.store.save(row, event=(tool_name, "forbidden"))
                 return self._result(row)
             if policy == ActionPolicy.APPROVAL and not row["approved"]:
-                row.update(status="awaiting_approval", pending_tool=tool_name)
+                _set(row, status="awaiting_approval", pending_tool=tool_name)
                 self.store.save(row, event=(tool_name, "approval_requested"))
                 return self._result(row)
             key = hashlib.sha256(
                 f"{row['run_id']}:{row['step_count']}:{tool_name}".encode()
             ).hexdigest()
             if tool.external_effect:
-                row.update(status="uncertain", pending_tool=tool_name)
+                _set(row, status="uncertain", pending_tool=tool_name)
                 self.store.save(row, event=(tool_name, "effect_started"))
             try:
                 state = tool.run(self.codec.decode(row["state"]), key)
             except Exception as exc:
-                row.update(
+                _set(
+                    row,
                     status="uncertain" if tool.external_effect else "failed",
                     pending_tool=tool_name,
                     error=f"{type(exc).__name__}: {exc}",
@@ -168,7 +187,8 @@ class WorkflowRunner(Generic[State]):
             try:
                 self._complete(row, tool_name, state, "completed")
             except (TypeError, ValueError) as exc:
-                row.update(
+                _set(
+                    row,
                     status="uncertain" if tool.external_effect else "failed",
                     pending_tool=tool_name,
                     error=f"cannot persist tool result: {exc}",
@@ -186,18 +206,23 @@ class WorkflowRunner(Generic[State]):
                 raise ValueError(f"undeclared branch target {choice!r}")
             destination = step.exit_step if choice is None else step.targets[choice]
         except Exception as exc:
-            row.update(status="failed", error=f"branch {step.name}: {exc}")
+            _set(row, status="failed", error=f"branch {step.name}: {exc}")
             self.store.save(row, event=(step.name, "failed"))
             return
-        row.update(next_step=destination, pending_tool=None, approved=0, error="")
+        _set(row, next_step=destination, pending_tool=None, approved=0, error="")
         self.store.save(row, event=(step.name, "branch:" + json.dumps(destination)))
 
     def _complete(
         self, row: RunRecord, tool_name: str, state: State, outcome: str
     ) -> RunResult[State]:
         encoded = self.codec.encode(state)
-        next_step = self.steps[row["next_step"]].next_step if self.definition else None
-        row.update(
+        next_step = (
+            cast(Step, self.steps[cast(str, row["next_step"])]).next_step
+            if self.definition
+            else None
+        )
+        _set(
+            row,
             status="ready",
             state=encoded,
             step_count=row["step_count"] + 1,

@@ -20,7 +20,7 @@ class JsonCodec(Generic[State]):
         return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
     def decode(self, value: str) -> State:
-        return json.loads(value)
+        return cast(State, json.loads(value))
 
 
 class RunRecord(TypedDict):

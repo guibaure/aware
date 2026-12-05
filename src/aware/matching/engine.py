@@ -3,11 +3,13 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from typing import cast
 
 from aware.matching.contracts import (
     CandidateBatch,
     ComponentRequirements,
     ComponentSelection,
+    Matcher,
     MatchResult,
     PipelineBatchResult,
     PipelineOutcome,
@@ -17,7 +19,9 @@ from aware.matching.contracts import (
     PreparedCatalogueContext,
     PreparedQueryContext,
     RepresentationRequirement,
+    Reranker,
     RerankResult,
+    Retriever,
     StageOutcome,
     StageSnapshot,
 )
@@ -58,7 +62,7 @@ class ComponentRegistry:
                 f"cannot configure {kind} component {selection.name!r}: {exc}"
             ) from exc
         if kind == "preparation":
-            methods = (
+            methods: tuple[str, ...] = (
                 "query_id",
                 "validate_requirements",
                 "prepare_catalogue",
@@ -86,11 +90,17 @@ class Pipeline:
         if not isinstance(spec.retriever, ComponentSelection):
             raise ValueError("PipelineSpec requires a retriever component")
         self.spec = spec
-        self.preparation: Preparation = registry.build("preparation", spec.preparation)
-        self.retriever = registry.build("retriever", spec.retriever)
-        self.matcher = registry.build("matcher", spec.matcher) if spec.matcher is not None else None
+        self.preparation = cast(Preparation, registry.build("preparation", spec.preparation))
+        self.retriever = cast(Retriever, registry.build("retriever", spec.retriever))
+        self.matcher = (
+            cast(Matcher, registry.build("matcher", cast(ComponentSelection, spec.matcher)))
+            if spec.matcher is not None
+            else None
+        )
         self.reranker = (
-            registry.build("reranker", spec.reranker) if spec.reranker is not None else None
+            cast(Reranker, registry.build("reranker", cast(ComponentSelection, spec.reranker)))
+            if spec.reranker is not None
+            else None
         )
         self.requirements = ComponentRequirements.union(
             [
