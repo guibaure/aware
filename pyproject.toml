@@ -51,6 +51,7 @@ source = ["aware"]
 
 [tool.coverage.report]
 show_missing = true
+fail_under = 85
 skip_covered = true
 
 [tool.ruff]
