@@ -1,4 +1,5 @@
 import pytest
+
 from aware.matching import (
     Candidate,
     CandidateBatch,
