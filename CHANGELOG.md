@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to follow
+[Semantic Versioning](https://semver.org/) once it leaves alpha.
+
+## [Unreleased]
+
+### Added
+
+- Workflow definitions with steps, branches and reusable subworkflows, compiled into one
+  graph with qualified step names.
+- `WorkflowRunner` with an explicit `ActionPolicy` per tool, approval, a step limit and
+  an agent-driver mode.
+- Checkpoints and events saved in one transaction, in SQLite or in a custom `RunStore`.
+- Recovery of runs that wait for approval, and of external effects that were interrupted
+  (`uncertain`), with a stable idempotency key.
+- Evaluation cases, results, binary and state metrics, and paired comparisons.
+- Resumable benchmark campaigns with atomic case reservations, baseline comparison and
+  pre-deployment validation.
+- Matching pipelines with preparation, retrieval, matching and reranking, per-stage
+  outcomes and traces, and refined and fusion retrievers.
+- Examples: document review and casting.
+- Typed package (`py.typed`), `mypy --strict`, Ruff, and a CI workflow for Python 3.10
+  to 3.14.
