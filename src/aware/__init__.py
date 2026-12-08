@@ -1,4 +1,7 @@
-"""Local workflows with explicit action policy and reproducible evaluation."""
+"""AWARE: Agentic Workflow Automation, Recovery & Evaluation.
+
+Local workflows with explicit action policy and reproducible evaluation.
+"""
 
 from aware.contracts import (
     AgentDriver,
