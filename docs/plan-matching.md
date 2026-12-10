@@ -2,6 +2,9 @@
 
 ## Révision prioritaire du plan
 
+Les étapes nommées sont ordonnées et en nombre libre. Chaque étape reçoit le catalogue admissible, la requête, les candidats courants et les résultats antérieurs. Elle peut rechercher, fusionner, filtrer ou reclasser, y compris via un client API injecté. Valider chaque sortie et tracer les échecs sans rejouer les appels.
+
+
 L’interface commune est `MatchingWorkflow` dans `src/aware/matching/workflow.py`. Elle reçoit un catalogue indexé, des requêtes métier et une stratégie. Un appel traite une requête ou un lot. Le résultat conserve les identifiants, scores, statuts et diagnostics de `Pipeline`. Aucune annotation ni conversion en texte n’est obligatoire.
 
 1. Accepter un `Pipeline` existant ou construire une stratégie avec `MatchingWorkflow.from_scorer` à partir de fonctions Python. Appliquer la règle d’admissibilité avant préparation. Une exclusion explicite prime sur le score. Un score nul reste valide et `None` écarte le candidat.

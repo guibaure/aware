@@ -142,6 +142,10 @@ or an explicit retry.
 
 ## Matching pipelines
 
+Build an ordered sequence of searches, filters, fusions and model calls with
+[MatchingWorkflow](docs/matching-workflows.md). Run the offline example with
+`uv run python -m aware.examples.hybrid`.
+
 `aware.matching` runs a query batch against a catalogue through registered components:
 preparation, a retriever, an optional matcher and an optional reranker. Every query gets
 a `PipelineResult` that records the outcome of each stage. A component that fails while a
@@ -158,6 +162,9 @@ The document review example classifies documents with a matching pipeline, route
 through a branch and a subworkflow, simulates the approval of a publication, and
 benchmarks the result. `aware.examples.casting` scores casting briefs against director
 labels with an injected predictor.
+
+Try the [Lean proof dependency example](docs/math-pilot.md) to compare two retrieval methods
+on 50 Mathlib and PFR statements against 882 versioned candidates.
 
 ## Documentation
 
