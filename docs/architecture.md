@@ -17,7 +17,7 @@ failures.
 | `aware.evaluation` | Cases, results, metrics and paired comparisons. |
 | `aware.benchmark` | `BenchmarkRunner`, baseline comparison, pre-deployment validation. |
 | `aware.matching` | Candidate matching: contracts, pipeline engine, representation builders, retrievers. |
-| `aware.examples` | Two complete, runnable examples. |
+| `aware.examples` | Runnable examples including hybrid search and Lean dependency retrieval. |
 
 ## Workflows
 
@@ -127,6 +127,8 @@ result or authorises a retry. Two processes cannot claim the same case.
   the check.
 
 ## Matching
+
+[MatchingWorkflow](matching-workflows.md) composes arbitrary named retrieval stages and groups independent queries by eligible catalogue.
 
 `Pipeline(spec, registry).run_batch(catalogue, queries)` runs:
 
