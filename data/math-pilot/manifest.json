@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "dataset_id": "math-results-pilot-v1",
+  "created_on": "2026-12-22",
+  "status": "pilot-source-derived",
+  "human_validated": false,
+  "counts": {
+    "problems": 50,
+    "results": 882,
+    "links": 1679,
+    "evidence": 50,
+    "problems_by_period": {
+      "1500-1699": 8,
+      "1700-1799": 11,
+      "1800-1899": 11,
+      "1900-1999": 10,
+      "2000-2026": 10
+    },
+    "problems_by_domain": {
+      "additive_combinatorics": 10,
+      "algebra": 8,
+      "analysis": 18,
+      "category_theory": 1,
+      "measure_probability": 2,
+      "number_theory": 7,
+      "set_theory": 2,
+      "topology": 2
+    },
+    "links_by_tier": {
+      "formal_exact": 1679
+    }
+  },
+  "files": {
+    "LICENSE-Apache-2.0.txt": {
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+      "size_bytes": 11357
+    },
+    "evidence.jsonl": {
+      "sha256": "81a66e836b6b07c3d6297306b535dd2a22043e893b5388c8efc567480856670e",
+      "size_bytes": 2055772
+    },
+    "links.jsonl": {
+      "sha256": "33eb0d09d1ad56c13727ed866e4e70752e778c27e3b55a3cda51bd79aa7656b3",
+      "size_bytes": 407997
+    },
+    "problems.jsonl": {
+      "sha256": "f5c38e0386c14744e2bc33c76b5682c2b9fb7640cc3f861faee7730cd056a0f4",
+      "size_bytes": 232553
+    },
+    "results.jsonl": {
+      "sha256": "f375dc918d2120955d7babe6eee4895eb3c5a0217c8bcc13c1f3ef8ba7888896",
+      "size_bytes": 881891
+    },
+    "sources.json": {
+      "sha256": "4f7c0028fc06bd1285babfea78789342eae241a1ad726be58e2fc6143c2044b0",
+      "size_bytes": 243220
+    }
+  },
+  "evidence_hierarchy": [
+    "formal_exact",
+    "published_proof_use",
+    "reviewed_relevance"
+  ],
+  "unused_tiers": [
+    "published_proof_use",
+    "reviewed_relevance"
+  ],
+  "unannotated_pair_status": "unknown",
+  "split": null,
+  "label_scope": "All distinct Expr.const references in ConstantInfo.thmInfo.value whose referenced ConstantInfo is thmInfo or axiomInfo, without unfolding other definitions. This is a complete syntactic direct-reference set in that declared scope, not a minimal set of mathematical prerequisites. Full direct constants and official transitive axiom closures are retained separately.",
+  "role_policy": "unspecified: no key/support role inferred automatically",
+  "historical_date_policy": "Family or reference-edition dates; unknown exact years remain null. Formalization creation metadata is separate.",
+  "catalogue_identity": "source environment plus Lean declaration name; different pinned versions are distinct entries, not distinct mathematical concepts.",
+  "known_limitations": [
+    "50 purposefully selected formal theorems, not an exhaustive or representative sample.",
+    "Contemporary stratum concentrated in one PFR project; Lean only, no Coq in this pilot.",
+    "No negative labels, human validation, independent natural-language exercises, or held-out split.",
+    "Compiled upstream Mathlib caches are trusted; local PFR build succeeded but the entire dependency stack was not rebuilt.",
+    "French summaries and historical attributions received an AI review, not human validation. Natural-language equivalence is not formalized; uncertain first-publication dates remain qualified or unset.",
+    "A theorem can have other proofs with different dependencies; missing pairs remain unknown."
+  ],
+  "extractor_files": {
+    "scripts/extract_math_dependencies.lean": "8489c32c28e05fadca496152c87df797ed427008cd6fe76fc6e1d732bc1482a0",
+    "scripts/extract_math_results_pilot.py": "daf7349c24e00a52c0c1b5cd817a38839c77c2179bed625b165e904fa3629a3f"
+  },
+  "review": {
+    "kind": "ai_semantic_and_historical_review",
+    "reviewer": "Codex",
+    "completed_on": "2026-12-22",
+    "problem_count": 50,
+    "scope": [
+      "French summaries compared with pinned Lean types and relevant definitions",
+      "Historical attributions checked against secondary accounts and edition metadata",
+      "Explicit type rendering re-extracted without changing proof references"
+    ],
+    "report": "reports/Relecture du pilote mathématique.md",
+    "natural_language_equivalence_formalized": false
+  },
+  "type_rendering": "Lean pretty-printer with explicit type arguments, universe levels and private names. Default-argument autoParam tactic annotations are removed after a definitional-equality check; proof terms are not modified."
+}
