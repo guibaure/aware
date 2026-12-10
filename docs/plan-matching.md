@@ -1,8 +1,15 @@
-# AWARE · Plan de développement du matching
+# AWARE · Workflow de matching indépendant du domaine
 
-**Décision proposée** — Rendre indépendants le classement lexical, l’exécution sur des catalogues filtrés et le calcul du rappel. Confier à l’exemple le format du pilote, le choix des exclusions et la syntaxe Lean. Une personne qui cherche cinq candidats doit pouvoir le faire sans posséder les preuves. Une personne qui compare les méthodes doit retrouver les 100 classements actuels.
+## Révision prioritaire du plan
 
-**Test de généricité** — Les trois opérations doivent fonctionner ensemble sur des documents ordinaires, sans importer le pilote ni ouvrir le corpus. L’exécution par lots doit aussi accepter le moteur de revue documentaire existant sans modifier ses règles. Les étapes S1 à S6 décrivent des changements proposés.
+L’interface commune est `MatchingWorkflow` dans `src/aware/matching/workflow.py`. Elle reçoit un catalogue indexé, des requêtes métier et une stratégie. Un appel traite une requête ou un lot. Le résultat conserve les identifiants, scores, statuts et diagnostics de `Pipeline`. Aucune annotation ni conversion en texte n’est obligatoire.
+
+1. Accepter un `Pipeline` existant ou construire une stratégie avec `MatchingWorkflow.from_scorer` à partir de fonctions Python. Appliquer la règle d’admissibilité avant préparation. Une exclusion explicite prime sur le score. Un score nul reste valide et `None` écarte le candidat.
+2. Mutualiser la préparation entre requêtes de même catalogue admissible via `run_excluding`. Conserver l’ordre initial. Réserver ce regroupement aux stratégies indépendantes de la composition du lot.
+3. Proposer le classement lexical comme stratégie optionnelle. Conserver la projection Lean, les fichiers et les preuves dans l’exemple. L’évaluation reste indépendante du workflow.
+4. Vérifier les préférences réciproques de profils fictifs, des intervalles de versions pour un inventaire fictif, les documents et les 100 classements du pilote. Aucun changement de cœur ne doit être nécessaire pour passer d’un cas à l’autre.
+
+Les sections suivantes détaillent la stratégie lexicale et le pilote. Le workflow commun ci-dessus remplace les appels directs au filtrage dans les adaptateurs.
 
 ## 1. Expérience attendue
 
