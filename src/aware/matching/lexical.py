@@ -1,0 +1,92 @@
+"""Binary term overlap and smoothed IDF cosine retrieval."""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping
+from typing import Literal, cast
+
+from .contracts import (
+    Candidate,
+    CandidateBatch,
+    ComponentRequirements,
+    PipelineSpec,
+    PreparedCatalogueContext,
+    PreparedQueryContext,
+    RepresentationRequirement,
+)
+from .engine import ComponentRegistry, Pipeline
+from .preparation import BuilderPreparation, RepresentationBuilder
+
+Method = Literal["overlap", "idf_cosine"]
+Terms = frozenset[str]
+
+
+def lexical_pipeline(
+    *,
+    tokenize: Callable[[str], Iterable[str]],
+    tokenizer_id: str,
+    query_id: Callable[[object], str],
+    query_text: Callable[[object], str],
+    method: Method,
+    top_k: int,
+) -> Pipeline:
+    if type(top_k) is not int or top_k <= 0 or method not in ("overlap", "idf_cosine"):
+        raise ValueError("Invalid method or top_k")
+    req = RepresentationRequirement("terms", tokenizer_id, parameters={"method": method})
+
+    class Index:
+        def __init__(self, records: Mapping[str, object]):
+            self.docs = {k: frozenset(tokenize(cast(str, v))) for k, v in records.items()}
+            self.weights: dict[str, float] = {}
+            self.masses: dict[str, float] = {}
+            if method == "idf_cosine":
+                counts = Counter(t for doc in self.docs.values() for t in doc)
+                self.weights = {
+                    t: (1 + math.log((1 + len(records)) / (1 + n))) ** 2 for t, n in counts.items()
+                }
+                self.masses = {k: self.mass(doc) for k, doc in self.docs.items()}
+
+        def mass(self, terms: Terms) -> float:
+            return math.fsum(self.weights.get(t, 1.0) for t in terms)
+
+    class Retriever:
+        requirements = ComponentRequirements(catalogue=(req,), query=(req,))
+
+        def retrieve(
+            self, query: PreparedQueryContext, catalogue: PreparedCatalogueContext
+        ) -> CandidateBatch:
+            index = cast(Index, catalogue.representation(req))
+            terms = cast(Terms, query.representation(req))
+            norm = index.mass(terms) if method == "idf_cosine" else 0
+            scores = {}
+            for key, doc in index.docs.items():
+                shared = terms & doc
+                score = float(len(shared))
+                if shared and method == "idf_cosine":
+                    score = index.mass(shared) / math.sqrt(norm * index.masses[key])
+                scores[key] = score
+            order = sorted(scores, key=lambda key: (-scores[key], key))
+            return CandidateBatch(
+                tuple(Candidate(k, scores={"similarity": scores[k]}) for k in order[:top_k])
+            )
+
+    prep = BuilderPreparation(
+        (
+            RepresentationBuilder(
+                req,
+                catalogue=lambda _, ctx: Index(ctx.records),
+                query=lambda ctx, _: frozenset(tokenize(cast(str, ctx.source))),
+            ),
+        ),
+        catalogue_records=lambda source: cast(Mapping[str, object], source),
+        query_id=query_id,
+        query_projection=query_text,
+    )
+    return Pipeline(
+        PipelineSpec("terms", method),
+        ComponentRegistry(
+            preparations={"terms": lambda _: prep}, retrievers={method: lambda _: Retriever()}
+        ),
+    )
