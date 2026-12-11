@@ -26,7 +26,22 @@ from aware.matching.preparation import (
 )
 from aware.matching.retrieval import FusionRetriever, RefinedRetriever
 
+from .workflow import (
+    MatchContext,
+    MatchingWorkflow,
+    MatchStage,
+    reciprocal_rank_fusion,
+    rerank_stage,
+    scoring_stage,
+)
+
 __all__ = [
+    "reciprocal_rank_fusion",
+    "rerank_stage",
+    "MatchContext",
+    "MatchingWorkflow",
+    "MatchStage",
+    "scoring_stage",
     "BuilderPreparation",
     "PreparedRepresentation",
     "RepresentationBuilder",

@@ -23,3 +23,11 @@ All notable changes are recorded here. The format follows
 - Examples: document review and casting.
 - Typed package (`py.typed`), `mypy --strict`, Ruff, and a CI workflow for Python 3.10
   to 3.14.
+- Ordered matching workflows with custom scoring, reciprocal-rank fusion, validated model
+  reranking and eligibility filtering.
+- Optional OpenAI-compatible embedding and reranking adapter with persistent SQLite
+  catalogue and embedding cache.
+- Math Results Pilot with the source dataset, lexical baseline metrics, locally generated
+  embedding experiment and replayable cache.
+- Testing, benchmarking and evaluation guide covering reference semantics, campaign
+  recovery and baseline comparison.

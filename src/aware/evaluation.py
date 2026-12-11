@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import cast
 
@@ -225,3 +226,18 @@ def identifier_set_comparison(pairs: Sequence[CasePair]) -> dict[str, object]:
             ratio(after["correct"], after["expected"]),
         ),
     }
+
+
+def recall_at_k(ranked: Sequence[str], reference: AbstractSet[str] | None, k: int) -> float | None:
+    """Fraction of reference IDs found in the first k positions, if defined."""
+    if type(k) is not int or k < 1:
+        raise ValueError("k must be a positive integer")
+    if (
+        isinstance(ranked, (str, bytes))
+        or len(set(ranked)) != len(ranked)
+        or (reference is not None and not isinstance(reference, AbstractSet))
+    ):
+        raise ValueError("Expected distinct ranked IDs and a reference set")
+    if any(not isinstance(x, str) or not x.strip() for x in (*ranked, *(reference or ()))):
+        raise ValueError("Invalid identifier")
+    return len(set(ranked[:k]) & reference) / len(reference) if reference else None

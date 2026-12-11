@@ -1,0 +1,164 @@
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+import pytest
+
+from aware.examples.model_api import ModelAPI, model_workflow, semantic_stage
+from aware.matching import MatchingWorkflow, PipelineOutcome
+
+
+@pytest.fixture
+def endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("AWARE_EMBEDDING_CACHE", str(tmp_path / "default.sqlite3"))
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, self.headers.get("Authorization"), body))
+            if body["model"] == "error":
+                self.send_error(429)
+                return
+            if self.path == "/v1/embeddings":
+                data = {
+                    "data": [
+                        {"index": i, "embedding": [0, 1] if text == "soup" else [1, 0]}
+                        for i, text in reversed(list(enumerate(body["input"])))
+                    ]
+                }
+            else:
+                reply = [1, 0] if body["model"] == "rank" else [0, 0]
+                data = {"choices": [{"message": {"content": json.dumps({"order": reply})}}]}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(data).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            yield ModelAPI(f"http://127.0.0.1:{server.server_port}/v1", "dummy"), requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_http_chain(endpoint):
+    client, calls = endpoint
+    flow = model_workflow(
+        client,
+        embedding_model="embed",
+        ranking_model="rank",
+        cache_queries=False,
+        pool_size=1,
+        batch_size=2,
+    )
+    result = flow.run(
+        {"b": "bike", "a": "bicycle", "c": "soup", "private": "hidden"},
+        "bike",
+        excluded=["private"],
+    )
+    assert result.candidates.identities == ("b", "a")
+    assert [path for path, _, _ in calls] == ["/v1/embeddings"] * 2 + ["/v1/chat/completions"]
+    assert all(auth == "Bearer dummy" for _, auth, _ in calls)
+    assert [body["input"] for _, _, body in calls[:-1]] == [["bike", "bike"], ["bicycle", "soup"]]
+    prompt = json.loads(calls[-1][2]["messages"][1]["content"])
+    assert prompt == {"query": "bike", "documents": ["bicycle", "bike"]}
+    assert "dummy" not in repr(client)
+    assert not flow.run({}, "empty").candidates.identities
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("model,stage,n", [("error", "semantic", 1), ("bad", "model", 2)])
+def test_stop_on_failure(endpoint, model, stage, n):
+    client, calls = endpoint
+    flow = model_workflow(client, embedding_model=model, ranking_model=model)
+    result = flow.run({"a": "bike", "b": "cycle"}, "bike")
+    assert result.outcome == PipelineOutcome.EXECUTION_FAILED
+    assert stage in result.error and len(calls) == n
+
+
+@pytest.mark.parametrize("vectors", [[], [[1], [1, 2]], [[0], [1]], [[1], [float("inf")]]])
+def test_bad_vectors(vectors):
+    flow = MatchingWorkflow(
+        query_id=str, stages={"semantic": semantic_stage(lambda chunk: vectors, top_k=1)}
+    )
+    assert flow.run({"a": "bike"}, "bike").outcome == PipelineOutcome.EXECUTION_FAILED
+
+
+def test_reject_insecure_transport():
+    with pytest.raises(ValueError):
+        ModelAPI("http://example.org/v1", "dummy")
+
+
+def test_persistent_hybrid(endpoint, tmp_path):
+    from aware.matching.catalogue import SQLiteCatalogue
+
+    client, calls = endpoint
+    path = tmp_path / "catalogue.sqlite3"
+    store = SQLiteCatalogue(path)
+    store.upsert(
+        {"a": "bike", "b": "bike", "c": "soup", "d": "hidden"}, metadata={"a": {"year": 2024}}
+    )
+
+    def search(revision="1"):
+        reopened = SQLiteCatalogue(path)
+        flow = model_workflow(
+            client, embedding_model="embed", store=reopened, cache_queries=False, revision=revision
+        )
+        result = flow.run(reopened.documents(), "ride", excluded=["d"])
+        assert result.outcome == PipelineOutcome.COMPLETED
+        return result.candidates.identities
+
+    first = search()
+    assert search() == first
+    assert len(calls) == 2
+    assert calls[0][2]["input"] == ["ride", "bike", "soup"]
+    assert calls[1][2]["input"] == ["ride"]
+    assert store.metadata("a") == {"year": 2024}
+    store.upsert({"c": "cycle"})
+    search()
+    assert calls[-1][2]["input"] == ["ride", "cycle"]
+    search("2")
+    assert calls[-1][2]["input"] == ["ride", "bike", "cycle"]
+    store.clear_vectors()
+    search()
+    assert calls[-1][2]["input"] == ["ride", "bike", "cycle"]
+
+
+def test_cache_no_partial_write(tmp_path):
+    from aware.matching.catalogue import SQLiteCatalogue
+
+    store = SQLiteCatalogue(tmp_path / "db")
+
+    def embed(chunk):
+        return [[1], [1, 0]]
+
+    flow = MatchingWorkflow(
+        query_id=str, stages={"semantic": semantic_stage(embed, top_k=1, store=store, space="test")}
+    )
+    assert flow.run({"a": "text"}, "q").outcome == PipelineOutcome.EXECUTION_FAILED
+    assert not store.vectors("test", ["q", "text"])
+    with pytest.raises(ValueError):
+        store.upsert({"a": "one", "b": ""})
+    assert store.documents() == {}
+
+
+def test_cache_first_by_default(endpoint):
+    client, calls = endpoint
+
+    def run(model="one", query="bike", **opts):
+        flow = model_workflow(client, embedding_model=model, **opts)
+        result = flow.run({"a": "bike", "b": "cycle"}, query)
+        assert result.outcome == PipelineOutcome.COMPLETED
+        return result.candidates
+
+    assert run() == run()
+    assert len(calls) == 1 and calls[0][2]["input"] == ["bike", "cycle"]
+    run(query="new")
+    assert calls[-1][2]["input"] == ["new"]
+    run(model="two")
+    assert calls[-1][2]["input"] == ["bike", "cycle"]
+    run(cache=False)
+    assert len(calls) == 4
