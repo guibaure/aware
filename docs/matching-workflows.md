@@ -133,7 +133,7 @@ if result.outcome == PipelineOutcome.EXECUTION_FAILED:
 print(result.candidates.identities)
 ```
 
-Without a cache, running this example sends the query and all eligible texts to the embedding
+On a cold cache, running this example sends the query and all eligible texts to the embedding
 provider on each search. Each batch contains up to 32 texts including the
 query in the first batch. Use a smaller batch for large texts and check the
 provider's token limits. The chat model receives the query and up to twice
@@ -171,7 +171,10 @@ independently in any text workflow. The HTTP example requires text records.
 
 ## Persisting records and document embeddings
 
-SQLite is optional. Pass the same store to each workflow. A caller may also use
+By default `model_workflow` first checks SQLite for both queries and documents.
+The file defaults to `~/.cache/aware/embeddings.sqlite3`. Set `AWARE_EMBEDDING_CACHE`
+to a per-tenant file or supply a store explicitly. Use `cache_queries=False` to
+skip query caching or `cache=False` to bypass the store entirely. A caller may also use
 the vector cache with an existing in-memory catalogue. For example, using the
 client and environment variables above, omit the chat model for fusion only.
 
@@ -192,8 +195,7 @@ SQLite stores unencrypted records and normalised binary vectors.
 
 Each search looks up document vectors by SHA-256 of exact text within the
 endpoint, model, revision and vector format. Identical texts retain distinct
-record IDs. The query and unique misses go to POST /embeddings. The query
-vector is never cached as a query. Valid document vectors are saved together
+record IDs. Only unique misses go to POST /embeddings. A warm cache needs no embedding request. Valid document vectors are saved together
 after dimension checks. Concurrent cold searches can duplicate API work.
 Change `revision` when a provider changes weights behind the same model name.
 Unused vectors remain until `store.clear_vectors()` clears all vector spaces.

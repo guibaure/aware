@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPSConnection
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -120,6 +122,7 @@ def semantic_stage(
     top_k: int,
     batch_size: int = 32,
     store: SQLiteCatalogue | None = None,
+    cache_queries: bool = True,
     space: str = "",
 ) -> MatchStage:
     """Rank eligible texts by cosine similarity, embedding each query once."""
@@ -136,9 +139,11 @@ def semantic_stage(
         if any(not isinstance(x, str) or not x.strip() for x in texts):
             raise ValueError("Expected nonempty text")
         documents = [str(x) for x in texts[1:]]
-        cached = store.vectors(space, documents) if store else {}
-        missing = list(dict.fromkeys(t for t in documents if t not in cached))
-        pending = [str(ctx.query), *missing]
+        query = str(ctx.query)
+        reusable = [query, *documents] if cache_queries else documents
+        cached = store.vectors(space, reusable) if store else {}
+        missing = list(dict.fromkeys(t for t in reusable if t not in cached))
+        pending = missing if cache_queries else [query, *missing]
         vectors: list[list[float]] = []
         for start in range(0, len(pending), batch_size):
             chunk = pending[start : start + batch_size]
@@ -146,10 +151,11 @@ def semantic_stage(
             if len(rows) != len(chunk):
                 raise ValueError("Missing vectors")
             vectors.extend(_unit(row) for row in rows)
-        fresh = dict(zip(missing, vectors[1:], strict=True))
+        fresh = dict(zip(missing, vectors if cache_queries else vectors[1:], strict=True))
         cached.update(fresh)
+        query_vector = cached[query] if cache_queries else vectors[0]
         scores = {
-            key: math.fsum(a * b for a, b in zip(vectors[0], cached[text], strict=True))
+            key: math.fsum(a * b for a, b in zip(query_vector, cached[text], strict=True))
             for key, text in zip(ctx.catalogue, documents, strict=True)
         }
         if store and fresh:
@@ -168,11 +174,24 @@ def model_workflow(
     embedding_model: str,
     ranking_model: str | None = None,
     store: SQLiteCatalogue | None = None,
+    cache_queries: bool = True,
+    cache: bool = True,
     revision: str = "1",
     pool_size: int = 10,
     batch_size: int = 32,
     initial: Pipeline | None = None,
 ) -> MatchingWorkflow:
+    """Cache query and document vectors by provider, model, revision and exact text."""
+    if not cache:
+        store = None
+    elif store is None:
+        location = os.environ.get("AWARE_EMBEDDING_CACHE")
+        if location:
+            store = SQLiteCatalogue(Path(location).expanduser())
+        else:
+            directory = Path.home() / ".cache" / "aware"
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            store = SQLiteCatalogue(directory / "embeddings.sqlite3")
     lexical = initial or lexical_pipeline(
         tokenize=lambda s: s.casefold().split(),
         tokenizer_id="casefold-split-v1",
@@ -189,6 +208,7 @@ def model_workflow(
                 top_k=pool_size,
                 batch_size=batch_size,
                 store=store,
+                cache_queries=cache_queries,
                 space=json.dumps(
                     [client.base_url.rstrip("/"), embedding_model, revision, "unit-f64-v1"]
                 ),
