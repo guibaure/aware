@@ -104,3 +104,67 @@ Use `run_batch(catalogue, queries, excluded_by_id=...)` for independent queries
 with unique IDs. Each distinct exclusion set prepares one catalogue. Results
 follow input order. For preparation that depends on the entire batch, use
 `Pipeline.run_batch` directly. No labels are needed for either path.
+
+## Optional embedding and chat APIs
+
+The [HTTP adapter](../src/aware/examples/model_api.py) uses the standard library.
+It supports OpenAI-compatible endpoints for embeddings and chat completions
+with JSON object output. Choose a trusted base URL including the API prefix
+(e.g. `https://api.openai.com/v1`). HTTPS is required except on loopback.
+Set the four environment variables below in your application or secret manager.
+
+```python
+import os
+
+from aware.examples.model_api import ModelAPI, model_workflow
+from aware.matching import PipelineOutcome
+
+client = ModelAPI(os.environ["MODEL_BASE_URL"], os.environ["MODEL_API_KEY"], timeout=30)
+flow = model_workflow(
+    client,
+    embedding_model=os.environ["EMBEDDING_MODEL"],
+    ranking_model=os.environ["RANKING_MODEL"],
+    pool_size=5,
+    batch_size=32,
+)
+result = flow.run({"a": "bicycle repair", "b": "bike maintenance"}, "repair bike")
+if result.outcome == PipelineOutcome.EXECUTION_FAILED:
+    raise RuntimeError(result.error)
+print(result.candidates.identities)
+```
+
+Running this example sends the query and all eligible texts to the embedding
+provider on each search. Each batch contains up to 32 texts including the
+query in the first batch. Use a smaller batch for large texts and check the
+provider's token limits. The chat model receives the query and up to twice
+the pool size in fused documents, identified by position. Its output changes
+the order while the scores retain their fusion values. An empty catalogue
+causes no requests. The timeout applies to socket operations. Calls can incur
+charges and have no automatic retries or persistent cache.
+
+To use the Lean adapter, import `load_pilot, pipeline` from
+`aware.examples.math_pilot`, pass `initial=pipeline(True)` to
+`model_workflow` and supply the following inputs. The initial pipeline uses
+its own limit of 50. Only use a provider authorised to process these texts.
+
+```python
+from aware.examples.math_pilot import load_pilot, pipeline
+
+flow = model_workflow(
+    client,
+    initial=pipeline(True),
+    embedding_model=os.environ["EMBEDDING_MODEL"],
+    ranking_model=os.environ["RANKING_MODEL"],
+)
+pilot = load_pilot("data/math-pilot")
+problem = pilot.problems["math-001"]
+result = flow.run(
+    {k: row["formal_type"] for k, row in pilot.results.items()},
+    (problem["id"], problem["query"]["formal_statement"]),
+    excluded=problem["candidate_exclusions"],
+)
+```
+
+For another provider, use `semantic_stage(embed, top_k=5)` with a callable
+returning one vector per input text in order, or use `client.reranker(model)`
+independently in any text workflow. The HTTP example requires text records.
