@@ -133,14 +133,14 @@ if result.outcome == PipelineOutcome.EXECUTION_FAILED:
 print(result.candidates.identities)
 ```
 
-Running this example sends the query and all eligible texts to the embedding
+Without a cache, running this example sends the query and all eligible texts to the embedding
 provider on each search. Each batch contains up to 32 texts including the
 query in the first batch. Use a smaller batch for large texts and check the
 provider's token limits. The chat model receives the query and up to twice
 the pool size in fused documents, identified by position. Its output changes
 the order while the scores retain their fusion values. An empty catalogue
 causes no requests. The timeout applies to socket operations. Calls can incur
-charges and have no automatic retries or persistent cache.
+charges and have no automatic retries.
 
 To use the Lean adapter, import `load_pilot, pipeline` from
 `aware.examples.math_pilot`, pass `initial=pipeline(True)` to
@@ -168,3 +168,37 @@ result = flow.run(
 For another provider, use `semantic_stage(embed, top_k=5)` with a callable
 returning one vector per input text in order, or use `client.reranker(model)`
 independently in any text workflow. The HTTP example requires text records.
+
+## Persisting records and document embeddings
+
+SQLite is optional. Pass the same store to each workflow. A caller may also use
+the vector cache with an existing in-memory catalogue. For example, using the
+client and environment variables above, omit the chat model for fusion only.
+
+```python
+from aware.matching.catalogue import SQLiteCatalogue
+
+store = SQLiteCatalogue("search.sqlite3")
+store.upsert({"a": "bike", "b": "bicycle"}, metadata={"a": {"category": "sport"}})
+flow = model_workflow(client, embedding_model=os.environ["EMBEDDING_MODEL"], store=store)
+result = flow.run(store.documents(), "repair bike")
+```
+
+Upsert replaces the supplied rows and their JSON metadata. Other rows remain.
+Read a record's metadata with `store.metadata("a")`. Only the text projection
+feeds lexical search and embeddings. Apply eligibility before retrieval.
+Keep separate files for different tenants and protect them as sensitive data.
+SQLite stores unencrypted records and normalised binary vectors.
+
+Each search looks up document vectors by SHA-256 of exact text within the
+endpoint, model, revision and vector format. Identical texts retain distinct
+record IDs. The query and unique misses go to POST /embeddings. The query
+vector is never cached as a query. Valid document vectors are saved together
+after dimension checks. Concurrent cold searches can duplicate API work.
+Change `revision` when a provider changes weights behind the same model name.
+Unused vectors remain until `store.clear_vectors()` clears all vector spaces.
+An optional chat reranker still makes a separate request per nonempty shortlist.
+
+Cosine search scans all eligible vectors in memory. For larger deployments,
+measure latency and memory before choosing an approximate index or a server
+such as PostgreSQL with pgvector. The default math CLI stays lexical and offline.

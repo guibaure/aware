@@ -84,3 +84,54 @@ def test_bad_vectors(vectors):
 def test_reject_insecure_transport():
     with pytest.raises(ValueError):
         ModelAPI("http://example.org/v1", "dummy")
+
+
+def test_persistent_hybrid(endpoint, tmp_path):
+    from aware.matching.catalogue import SQLiteCatalogue
+
+    client, calls = endpoint
+    path = tmp_path / "catalogue.sqlite3"
+    store = SQLiteCatalogue(path)
+    store.upsert(
+        {"a": "bike", "b": "bike", "c": "soup", "d": "hidden"}, metadata={"a": {"year": 2024}}
+    )
+
+    def search(revision="1"):
+        reopened = SQLiteCatalogue(path)
+        flow = model_workflow(client, embedding_model="embed", store=reopened, revision=revision)
+        result = flow.run(reopened.documents(), "ride", excluded=["d"])
+        assert result.outcome == PipelineOutcome.COMPLETED
+        return result.candidates.identities
+
+    first = search()
+    assert search() == first
+    assert len(calls) == 2
+    assert calls[0][2]["input"] == ["ride", "bike", "soup"]
+    assert calls[1][2]["input"] == ["ride"]
+    assert store.metadata("a") == {"year": 2024}
+    store.upsert({"c": "cycle"})
+    search()
+    assert calls[-1][2]["input"] == ["ride", "cycle"]
+    search("2")
+    assert calls[-1][2]["input"] == ["ride", "bike", "cycle"]
+    store.clear_vectors()
+    search()
+    assert calls[-1][2]["input"] == ["ride", "bike", "cycle"]
+
+
+def test_cache_no_partial_write(tmp_path):
+    from aware.matching.catalogue import SQLiteCatalogue
+
+    store = SQLiteCatalogue(tmp_path / "db")
+
+    def embed(chunk):
+        return [[1], [1, 0]]
+
+    flow = MatchingWorkflow(
+        query_id=str, stages={"semantic": semantic_stage(embed, top_k=1, store=store, space="test")}
+    )
+    assert flow.run({"a": "text"}, "q").outcome == PipelineOutcome.EXECUTION_FAILED
+    assert not store.vectors("test", ["q", "text"])
+    with pytest.raises(ValueError):
+        store.upsert({"a": "one", "b": ""})
+    assert store.documents() == {}
