@@ -9,7 +9,8 @@ from aware.matching import MatchingWorkflow, PipelineOutcome
 
 
 @pytest.fixture
-def endpoint():
+def endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("AWARE_EMBEDDING_CACHE", str(tmp_path / "default.sqlite3"))
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -46,7 +47,12 @@ def endpoint():
 def test_http_chain(endpoint):
     client, calls = endpoint
     flow = model_workflow(
-        client, embedding_model="embed", ranking_model="rank", pool_size=1, batch_size=2
+        client,
+        embedding_model="embed",
+        ranking_model="rank",
+        cache_queries=False,
+        pool_size=1,
+        batch_size=2,
     )
     result = flow.run(
         {"b": "bike", "a": "bicycle", "c": "soup", "private": "hidden"},
@@ -98,7 +104,9 @@ def test_persistent_hybrid(endpoint, tmp_path):
 
     def search(revision="1"):
         reopened = SQLiteCatalogue(path)
-        flow = model_workflow(client, embedding_model="embed", store=reopened, revision=revision)
+        flow = model_workflow(
+            client, embedding_model="embed", store=reopened, cache_queries=False, revision=revision
+        )
         result = flow.run(reopened.documents(), "ride", excluded=["d"])
         assert result.outcome == PipelineOutcome.COMPLETED
         return result.candidates.identities
@@ -135,3 +143,22 @@ def test_cache_no_partial_write(tmp_path):
     with pytest.raises(ValueError):
         store.upsert({"a": "one", "b": ""})
     assert store.documents() == {}
+
+
+def test_cache_first_by_default(endpoint):
+    client, calls = endpoint
+
+    def run(model="one", query="bike", **opts):
+        flow = model_workflow(client, embedding_model=model, **opts)
+        result = flow.run({"a": "bike", "b": "cycle"}, query)
+        assert result.outcome == PipelineOutcome.COMPLETED
+        return result.candidates
+
+    assert run() == run()
+    assert len(calls) == 1 and calls[0][2]["input"] == ["bike", "cycle"]
+    run(query="new")
+    assert calls[-1][2]["input"] == ["new"]
+    run(model="two")
+    assert calls[-1][2]["input"] == ["bike", "cycle"]
+    run(cache=False)
+    assert len(calls) == 4
