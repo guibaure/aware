@@ -16,8 +16,8 @@ failures.
 | `aware.storage` | Codec and store protocols, plus the SQLite implementations. |
 | `aware.evaluation` | Cases, results, metrics and paired comparisons. |
 | `aware.benchmark` | `BenchmarkRunner`, baseline comparison, pre-deployment validation. |
-| `aware.matching` | Candidate matching: contracts, pipeline engine, representation builders, retrievers. |
-| `aware.examples` | Two complete, runnable examples. |
+| `aware.matching` | Candidate matching: pipelines, ordered workflows, scoring, fusion, lexical retrieval and SQLite catalogue/vector cache. |
+| `aware.examples` | Document review, casting, hybrid model calls and the Math Results Pilot. |
 
 ## Workflows
 
@@ -128,6 +128,8 @@ result or authorises a retry. Two processes cannot claim the same case.
 
 ## Matching
 
+[MatchingWorkflow](matching-workflows.md) composes arbitrary named retrieval stages and groups independent queries by eligible catalogue.
+
 `Pipeline(spec, registry).run_batch(catalogue, queries)` runs:
 
 1. `prepare_catalogue`, once per batch;
@@ -151,6 +153,10 @@ identifiers raise before anything runs.
 `FusionRetriever` merges several retrievers with a fusion function. Both raise a
 `StageTraceError` that carries the snapshots collected so far.
 
+## Testing and evaluation
+
+Use the [testing, benchmarking and evaluation guide](testing-and-evaluation.md) for the test suite, evaluation semantics, resumable campaigns and comparison APIs.
+
 ## Extension points
 
 | To change | Implement |
@@ -159,7 +165,8 @@ identifiers raise before anything runs.
 | Where benchmark results are stored | `BenchmarkStore` |
 | How state is serialised | `WorkflowCodec` (default `JsonCodec`) |
 | How an agent picks tools | `AgentDriver` |
-| Matching components | `Preparation`, `Retriever`, `Matcher`, `Reranker` |
+| Matching stages and storage | `MatchingWorkflow`, `MatchStage`, `SQLiteCatalogue` |
+| Pipeline components | `Preparation`, `Retriever`, `Matcher`, `Reranker` |
 
 ## Constraints
 
