@@ -20,6 +20,7 @@ from aware.matching import (
     reciprocal_rank_fusion,
     rerank_stage,
 )
+from aware.matching.catalogue import SQLiteCatalogue
 from aware.matching.lexical import lexical_pipeline
 
 
@@ -114,11 +115,19 @@ def _unit(row: Sequence[float]) -> list[float]:
 
 
 def semantic_stage(
-    embed: Callable[[list[str]], Sequence[Sequence[float]]], *, top_k: int, batch_size: int = 32
+    embed: Callable[[list[str]], Sequence[Sequence[float]]],
+    *,
+    top_k: int,
+    batch_size: int = 32,
+    store: SQLiteCatalogue | None = None,
+    space: str = "",
 ) -> MatchStage:
     """Rank eligible texts by cosine similarity, embedding each query once."""
     if any(type(x) is not int or x < 1 for x in (top_k, batch_size)):
         raise ValueError("Expected positive integer limits")
+
+    if store is not None and not space.strip():
+        raise ValueError("Specify the embedding space for persistent caching")
 
     def search(ctx: MatchContext) -> CandidateBatch:
         if not ctx.catalogue:
@@ -126,17 +135,25 @@ def semantic_stage(
         texts = [ctx.query, *ctx.catalogue.values()]
         if any(not isinstance(x, str) or not x.strip() for x in texts):
             raise ValueError("Expected nonempty text")
+        documents = [str(x) for x in texts[1:]]
+        cached = store.vectors(space, documents) if store else {}
+        missing = list(dict.fromkeys(t for t in documents if t not in cached))
+        pending = [str(ctx.query), *missing]
         vectors: list[list[float]] = []
-        for start in range(0, len(texts), batch_size):
-            chunk = [str(x) for x in texts[start : start + batch_size]]
+        for start in range(0, len(pending), batch_size):
+            chunk = pending[start : start + batch_size]
             rows = embed(chunk)
             if len(rows) != len(chunk):
                 raise ValueError("Missing vectors")
             vectors.extend(_unit(row) for row in rows)
+        fresh = dict(zip(missing, vectors[1:], strict=True))
+        cached.update(fresh)
         scores = {
-            key: math.fsum(a * b for a, b in zip(vectors[0], vec, strict=True))
-            for key, vec in zip(ctx.catalogue, vectors[1:], strict=True)
+            key: math.fsum(a * b for a, b in zip(vectors[0], cached[text], strict=True))
+            for key, text in zip(ctx.catalogue, documents, strict=True)
         }
+        if store and fresh:
+            store.save_vectors(space, fresh)
         order = sorted(scores, key=lambda key: (-scores[key], key))
         return CandidateBatch(
             tuple(Candidate(k, scores={"cosine": scores[k]}) for k in order[:top_k])
@@ -149,7 +166,9 @@ def model_workflow(
     client: ModelAPI,
     *,
     embedding_model: str,
-    ranking_model: str,
+    ranking_model: str | None = None,
+    store: SQLiteCatalogue | None = None,
+    revision: str = "1",
     pool_size: int = 10,
     batch_size: int = 32,
     initial: Pipeline | None = None,
@@ -169,8 +188,12 @@ def model_workflow(
                 lambda chunk: client.embed(embedding_model, chunk),
                 top_k=pool_size,
                 batch_size=batch_size,
+                store=store,
+                space=json.dumps(
+                    [client.base_url.rstrip("/"), embedding_model, revision, "unit-f64-v1"]
+                ),
             ),
             "hybrid": reciprocal_rank_fusion("initial", "semantic"),
-            "model": client.reranker(ranking_model),
+            **({"model": client.reranker(ranking_model)} if ranking_model else {}),
         },
     )
