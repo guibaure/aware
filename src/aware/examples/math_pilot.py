@@ -211,7 +211,7 @@ def evaluate(root: Path, weighted: bool) -> Row:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, default=Path("data/math-pilot"))
+    parser.add_argument("--data", type=Path, default=Path("examples/math-results-pilot/data"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output", type=Path)
     mode.add_argument("--problem")

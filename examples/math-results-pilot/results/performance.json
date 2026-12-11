@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "measured_at_utc": "2026-12-22T23:36:28+00:00",
+  "dataset": {
+    "id": "math-results-pilot-v1",
+    "problems": 50,
+    "versioned_candidates": 882,
+    "direct_proof_links": 1679,
+    "annotations_human_validated": false,
+    "label_scope": "direct theorem or axiom constants referenced in the supplied Lean proof"
+  },
+  "methodology": {
+    "metric": "macro recall at k",
+    "formula": "mean over 50 problems of retrieved annotated IDs in the first k divided by that problem reference count",
+    "k": [
+      1,
+      10,
+      50
+    ],
+    "candidate_limit": 50,
+    "exclusions_applied_before_each_catalogue_preparation": true
+  },
+  "lexical_baseline": {
+    "overlap": {
+      "macro_recall_at_k": {
+        "recall@1": 0.12217836189707983,
+        "recall@10": 0.25358204402024465,
+        "recall@50": 0.3245134901357817
+      },
+      "ranked_id_sha256": "c1bd934914ba3d37f2a536fae524630dc2db76883b17bf025602ab6bfaa3a9a1"
+    },
+    "idf_cosine": {
+      "macro_recall_at_k": {
+        "recall@1": 0.1261482031669211,
+        "recall@10": 0.28814238585452157,
+        "recall@50": 0.4137664761485292
+      },
+      "ranked_id_sha256": "4c43c2f7903375fdc1fb3a34b4759c7fb8e7cf39de08dfdf922bbdd6042de836"
+    }
+  },
+  "embedding_experiment": {
+    "model": "sentence-transformers/all-MiniLM-L6-v2",
+    "weights": "quantized ONNX model_quint8_avx2.onnx",
+    "weights_sha256": "b941bf19f1f1283680f449fa6a7336bb5600bdcd5f84d10ddc5cd72218a0fd21",
+    "tokenizer_sha256": "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037",
+    "embedding_dimension": 384,
+    "pooling": "mean over last_hidden_state; normalised by AWARE",
+    "max_tokens": 256,
+    "runtime": "ONNX Runtime 1.32.0, Tokenizers 0.21.4, NumPy 2.5.5",
+    "environment": {
+      "python": "3.12.14",
+      "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+      "cpu_quota": 2
+    },
+    "cache": {
+      "backend": "SQLiteCatalogue",
+      "space_revision": "b941bf19-mean256-v1",
+      "cached_unique_text_vectors": 836,
+      "cache_file": "embeddings.sqlite3",
+      "cache_file_sha256": "52bfb6b643f6e18b1135e9ba0cff0c1ab382dbbe6479a172c1bfcd3ef5714942"
+    },
+    "runs": {
+      "cold": {
+        "seconds": 35.83251526599997,
+        "embedding_api_calls": 66,
+        "texts_sent": 836,
+        "macro_recall_at_k": {
+          "initial": {
+            "recall@1": 0.1261482031669211,
+            "recall@10": 0.28814238585452157,
+            "recall@50": 0.4137664761485292
+          },
+          "semantic": {
+            "recall@1": 0.1297988730987481,
+            "recall@10": 0.25264473789553776,
+            "recall@50": 0.3429681221445699
+          },
+          "hybrid": {
+            "recall@1": 0.127187761987637,
+            "recall@10": 0.2995697826515302,
+            "recall@50": 0.3954076870385186
+          }
+        },
+        "ranked_id_sha256": {
+          "initial": "4c43c2f7903375fdc1fb3a34b4759c7fb8e7cf39de08dfdf922bbdd6042de836",
+          "semantic": "c4c2b9fba43454f3de05f91ebf19753e449c1e8680b9b4b2519f0cea330ba10b",
+          "hybrid": "578e5dd579ae294aeefd9183591b84c825d977b119bd99f12c12fa3adcd7cc74"
+        }
+      },
+      "warm": {
+        "seconds": 3.0625377810001737,
+        "embedding_api_calls": 0,
+        "texts_sent": 0,
+        "macro_recall_at_k": {
+          "initial": {
+            "recall@1": 0.1261482031669211,
+            "recall@10": 0.28814238585452157,
+            "recall@50": 0.4137664761485292
+          },
+          "semantic": {
+            "recall@1": 0.1297988730987481,
+            "recall@10": 0.25264473789553776,
+            "recall@50": 0.3429681221445699
+          },
+          "hybrid": {
+            "recall@1": 0.127187761987637,
+            "recall@10": 0.2995697826515302,
+            "recall@50": 0.3954076870385186
+          }
+        },
+        "ranked_id_sha256": {
+          "initial": "4c43c2f7903375fdc1fb3a34b4759c7fb8e7cf39de08dfdf922bbdd6042de836",
+          "semantic": "c4c2b9fba43454f3de05f91ebf19753e449c1e8680b9b4b2519f0cea330ba10b",
+          "hybrid": "578e5dd579ae294aeefd9183591b84c825d977b119bd99f12c12fa3adcd7cc74"
+        }
+      },
+      "speedup": 11.700268805923978
+    },
+    "notes": [
+      "The embedding service ran locally; no external API calls were made.",
+      "350 of 836 unique input texts exceeded the 256-token limit and were truncated.",
+      "Timings are one measurement from this two-CPU Linux container, not a general performance guarantee.",
+      "The LLM reranker was not used.",
+      "The first-stage IDF search, semantic search and reciprocal-rank fusion were evaluated separately."
+    ]
+  }
+}
