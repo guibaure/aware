@@ -111,7 +111,7 @@ The [HTTP adapter](../src/aware/examples/model_api.py) uses the standard library
 It supports OpenAI-compatible endpoints for embeddings and chat completions
 with JSON object output. Choose a trusted base URL including the API prefix
 (e.g. `https://api.openai.com/v1`). HTTPS is required except on loopback.
-Set the four environment variables below in your application or secret manager.
+Set the environment variables in your application or secret manager.
 
 ```python
 import os
@@ -156,7 +156,7 @@ flow = model_workflow(
     embedding_model=os.environ["EMBEDDING_MODEL"],
     ranking_model=os.environ["RANKING_MODEL"],
 )
-pilot = load_pilot("data/math-pilot")
+pilot = load_pilot("examples/math-results-pilot/data")
 problem = pilot.problems["math-001"]
 result = flow.run(
     {k: row["formal_type"] for k, row in pilot.results.items()},

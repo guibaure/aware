@@ -11,7 +11,7 @@ from aware.examples.document_review import Document, ReviewRule, document_pipeli
 from aware.examples.math_pilot import load_pilot
 from aware.matching import BuilderPreparation, MatchingWorkflow
 
-ROOT = Path(__file__).resolve().parents[2] / "data/math-pilot"
+ROOT = Path(__file__).resolve().parents[2] / "examples/math-results-pilot/data"
 
 
 def test_documents():
