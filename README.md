@@ -1,7 +1,7 @@
 # AWARE
 
 [![CI](https://github.com/guibaure/aware/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/guibaure/aware/actions/workflows/ci.yml)
-![Python 3.10–3.14](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue)
+![Python 3.11–3.15](https://img.shields.io/badge/python-3.11%E2%80%933.15-blue)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-green.svg)](LICENSE)
 
 **Agentic Workflow Automation, Recovery & Evaluation**
@@ -18,7 +18,7 @@ AWARE is a Python library for building tool-using workflows, controlling externa
 
 ## Install
 
-AWARE requires Python 3.10 or later. Install from a checkout:
+AWARE requires Python 3.11 or later. Install from a checkout:
 
 ~~~console
 pip install .
@@ -83,7 +83,7 @@ uv run mypy
 uv run pytest --cov
 ~~~
 
-CI checks Python 3.10 through 3.14. The coverage threshold is 85%.
+CI checks Python 3.11 through 3.15. The coverage threshold is 85%.
 
 ## Project documents
 
