@@ -1,5 +1,6 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, replace
 from threading import Barrier
 
@@ -159,7 +160,7 @@ def test_sqlite_checkpoint_and_event_are_one_transaction(tmp_path):
         error="",
     )
     store.create(row)
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
             "CREATE TRIGGER reject_event BEFORE INSERT ON events "
             "BEGIN SELECT RAISE(ABORT, 'event unavailable'); END"
@@ -185,3 +186,40 @@ def test_sqlite_case_reservations_have_a_single_owner(tmp_path):
         reservations = tuple(pool.map(reserve, range(2)))
     assert sorted(row.claimed for row in reservations) == [False, True]
     assert all(row.status == "uncertain" and row.result is None for row in reservations)
+
+
+def test_sqlite_stores_close_every_connection(tmp_path, monkeypatch):
+    connect = sqlite3.connect
+    opened = []
+
+    def recording_connect(*args, **kwargs):
+        opened.append(connect(*args, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(sqlite3, "connect", recording_connect)
+    runs = SQLiteRunStore(tmp_path / "runs.sqlite3")
+    row = {
+        "run_id": "run",
+        "workflow_id": "workflow",
+        "status": "ready",
+        "state": "0",
+        "step_count": 0,
+        "next_step": None,
+        "pending_tool": None,
+        "approved": 0,
+        "error": "",
+    }
+    runs.create(row)
+    runs.load("run")
+    runs.save(row, event=("increment", "completed"))
+    runs.events("run")
+    campaigns = SQLiteBenchmarkStore(tmp_path / "campaigns.sqlite3")
+    campaigns.register(CampaignRecord("campaign", "data", "cases", "workflow", "evaluator", "{}"))
+    campaigns.reserve("campaign", "config", "one")
+    campaigns.record_result("campaign", "config", "one", "{}")
+    campaigns.reserve("campaign", "config", "two")
+    campaigns.resolve("campaign", "config", "two", result=None)
+    assert len(opened) == 11
+    for connection in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            connection.execute("SELECT 1")

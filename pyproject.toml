@@ -43,6 +43,7 @@ packages = ["src/aware"]
 
 [tool.pytest.ini_options]
 addopts = ["--strict-config", "--strict-markers"]
+filterwarnings = ["error"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 

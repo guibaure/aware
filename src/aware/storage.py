@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Generic, NamedTuple, Protocol, TypedDict, TypeVar, cast
@@ -95,7 +96,7 @@ class SQLiteRunStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, status TEXT NOT NULL,
@@ -110,7 +111,7 @@ class SQLiteRunStore:
             """)
 
     def create(self, row: RunRecord) -> None:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute(
                 "INSERT INTO runs VALUES (:run_id,:workflow_id,:status,:state,:step_count,"
                 ":next_step,:pending_tool,:approved,:error)",
@@ -118,7 +119,7 @@ class SQLiteRunStore:
             )
 
     def load(self, run_id: str) -> RunRecord:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             connection.row_factory = sqlite3.Row
             row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
         if row is None:
@@ -126,7 +127,7 @@ class SQLiteRunStore:
         return cast(RunRecord, dict(row))
 
     def save(self, row: RunRecord, *, event: tuple[str, str] | None = None) -> None:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute(
                 "UPDATE runs SET status=:status,state=:state,step_count=:step_count,"
                 "next_step=:next_step,pending_tool=:pending_tool,approved=:approved,"
@@ -140,7 +141,7 @@ class SQLiteRunStore:
                 )
 
     def events(self, run_id: str) -> tuple[RunEvent, ...]:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 "SELECT step_count,tool,outcome FROM events WHERE run_id=? ORDER BY id", (run_id,)
@@ -152,7 +153,7 @@ class SQLiteBenchmarkStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS campaigns (
                     campaign_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL,
@@ -168,7 +169,7 @@ class SQLiteBenchmarkStore:
             """)
 
     def register(self, campaign: CampaignRecord) -> None:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute("INSERT OR IGNORE INTO campaigns VALUES (?,?,?,?,?,?)", campaign)
             recorded = connection.execute(
                 "SELECT * FROM campaigns WHERE campaign_id=?", (campaign.campaign_id,)
@@ -177,7 +178,7 @@ class SQLiteBenchmarkStore:
                 raise ValueError("campaign identity or configurations changed during resume")
 
     def reserve(self, campaign_id: str, configuration: str, case_id: str) -> CaseReservation:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO outcomes VALUES (?,?,?,?,?)",
                 (campaign_id, configuration, case_id, "uncertain", None),
@@ -193,7 +194,7 @@ class SQLiteBenchmarkStore:
     def record_result(
         self, campaign_id: str, configuration: str, case_id: str, result: str
     ) -> None:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute(
                 "UPDATE outcomes SET status='completed',result=? "
                 "WHERE campaign_id=? AND configuration=? AND case_id=?",
@@ -203,7 +204,7 @@ class SQLiteBenchmarkStore:
     def resolve(
         self, campaign_id: str, configuration: str, case_id: str, *, result: str | None
     ) -> None:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             row = connection.execute(
                 "SELECT status FROM outcomes WHERE campaign_id=? AND configuration=? AND case_id=?",
                 (campaign_id, configuration, case_id),

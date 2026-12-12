@@ -8,6 +8,7 @@ import json
 import sqlite3
 import statistics
 import time
+from contextlib import closing
 from pathlib import Path
 
 from aware.examples.math_pilot import load_pilot, pipeline
@@ -113,7 +114,7 @@ def main() -> None:
         for stage, rankings in stage_rankings.items()
     }
     space = json.dumps([args.endpoint.rstrip("/"), MODEL_ID, MODEL_REVISION, "unit-f64-v1"])
-    with sqlite3.connect(store.path) as connection:
+    with closing(sqlite3.connect(store.path)) as connection:
         cache_entries = connection.execute(
             "SELECT count(*) FROM aware_vectors WHERE space = ?", (space,)
         ).fetchone()[0]
