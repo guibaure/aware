@@ -1,5 +1,6 @@
 import hashlib
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -13,13 +14,13 @@ from aware.runtime import WorkflowRunner
 
 def _restore(tmp_path, name):
     path = tmp_path / f"{name}.sqlite3"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         connection.executescript((Path(__file__).parent / "fixtures" / f"{name}.sql").read_text())
     return path
 
 
 def _schema(path):
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         return connection.execute("SELECT name,sql FROM sqlite_master ORDER BY name").fetchall()
 
 

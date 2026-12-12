@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 
 from aware import SQLiteRunStore
 from aware.benchmark import validate_predeployment
@@ -34,7 +35,7 @@ def test_document_demo_evaluates_structured_results_and_reuses_completed_cases(t
         row.prediction is None and row.probability is None for row in report.results["local"]
     )
     assert run_demo(tmp_path) == report
-    with sqlite3.connect(tmp_path / "workflows.sqlite3") as connection:
+    with closing(sqlite3.connect(tmp_path / "workflows.sqlite3")) as connection:
         assert connection.execute("SELECT count(*) FROM runs").fetchone() == (2,)
         states = connection.execute("SELECT step_count FROM runs ORDER BY step_count").fetchall()
     assert states == [(3,), (4,)]
