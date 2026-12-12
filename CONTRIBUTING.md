@@ -4,7 +4,7 @@ Thank you for helping. This guide covers what a change needs to be merged.
 
 ## Set up
 
-You need Python 3.10 or later and [uv](https://docs.astral.sh/uv/).
+You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
 
 ```console
 git clone https://github.com/guibaure/aware.git

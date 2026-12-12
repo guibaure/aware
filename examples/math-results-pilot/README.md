@@ -6,7 +6,7 @@ The example exercises AWARE's retrieval, hybrid ranking, persistent embedding ca
 
 ## Run the lexical example
 
-From the repository root, with Python 3.10+ and uv:
+From the repository root, with Python 3.11+ and uv:
 
 ~~~console
 uv sync --locked
@@ -66,7 +66,7 @@ Offline mode fails on any cache miss. The replay should report zero embedding AP
 
 ### Regenerate embeddings locally
 
-The model weights are not committed. The local service requires Python 3.10+ and these optional packages:
+The model weights are not committed. The local service requires Python 3.12+, because of the pinned NumPy release, and these optional packages:
 
 ~~~console
 python -m venv .venv-math-embeddings
