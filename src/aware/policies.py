@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 
 
-class ActionPolicy(str, Enum):
+class ActionPolicy(StrEnum):
     AUTOMATIC = "automatic"
     APPROVAL = "approval"
     FORBIDDEN = "forbidden"
