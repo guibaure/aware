@@ -11,12 +11,12 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from aware.examples.math_pilot import load_pilot, pipeline
 from aware.matching.catalogue import SQLiteCatalogue
 from aware.matching.contracts import PipelineOutcome
 from aware.matching.model_api import ModelAPI, model_workflow
+from examples.math_results_pilot.pilot import DATA, load_pilot, pipeline
 
-CASE_ROOT = Path(__file__).resolve().parents[1]
+CACHE = Path(__file__).resolve().parent / "results/embeddings.sqlite3"
 MODEL_ID = "sentence-transformers/all-MiniLM-L6-v2"
 MODEL_REVISION = "b941bf19-mean256-v1"
 DEFAULT_ENDPOINT = "http://127.0.0.1:18765/v1"
@@ -44,8 +44,8 @@ def ranking_digest(rankings: dict[str, list[str]]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database", type=Path, default=CASE_ROOT / "results/embeddings.sqlite3")
-    parser.add_argument("--data", type=Path, default=CASE_ROOT / "data")
+    parser.add_argument("--database", type=Path, default=CACHE)
+    parser.add_argument("--data", type=Path, default=DATA)
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--offline", action="store_true")
@@ -86,7 +86,9 @@ def main() -> None:
     if len(results) != len(pilot.problems):
         raise RuntimeError("Workflow returned an incomplete batch")
 
-    stage_rankings = {name: {} for name in ("initial", "semantic", "hybrid")}
+    stage_rankings: dict[str, dict[str, list[str]]] = {
+        name: {} for name in ("initial", "semantic", "hybrid")
+    }
     for result in results:
         if result.outcome == PipelineOutcome.EXECUTION_FAILED:
             raise RuntimeError(f"{result.query_id}/{result.failure_stage}: {result.error}")

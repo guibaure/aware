@@ -3,7 +3,7 @@ from contextlib import closing
 
 from aware import SQLiteRunStore
 from aware.benchmark import validate_predeployment
-from aware.examples.document_review import document_runner, run_demo
+from examples.document_review import document_runner, run_demo
 
 
 def test_document_review_requires_approval_inside_the_subworkflow(tmp_path):

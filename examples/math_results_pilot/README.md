@@ -2,7 +2,16 @@
 
 This example shows AWARE matching formal Lean theorem statements to versioned declarations cited in their proof terms. It uses 50 problems, 882 candidates and 1,679 direct proof-reference labels from Mathlib and PFR.
 
-The example exercises AWARE's retrieval, hybrid ranking, persistent embedding cache and reference-aware evaluation. The full dataset card is in [data/README.md](data/README.md). See the measured results in [results/performance.json](results/performance.json).
+The example exercises AWARE's retrieval, hybrid ranking, persistent embedding cache and reference-aware evaluation.
+
+| Path | Contents |
+| --- | --- |
+| `pilot.py` | Loads and checks the dataset, searches one problem or evaluates all of them. |
+| `run_benchmark.py` | Runs the lexical, semantic and fused rankings, then records Recall@K, timings, API calls and ranking digests. |
+| `local_embedding_server.py` | Serves MiniLM embeddings on loopback through the endpoint AWARE expects. It sends no text elsewhere. |
+| `requirements-local-model.txt` | Pins the packages that only the local server needs. |
+| [`data/`](data/README.md) | The dataset and its card. |
+| [`results/`](results/README.md) | The [measured results](results/performance.json) and the prefilled embedding cache. |
 
 ## Run the lexical example
 
@@ -10,9 +19,7 @@ From the repository root, with Python 3.11+ and uv:
 
 ~~~console
 uv sync --locked
-uv run python -m aware.examples.math_pilot \
-  --data examples/math-results-pilot/data \
-  --problem math-001 --top-k 5
+uv run python -m examples.math_results_pilot.pilot --problem math-001 --top-k 5
 ~~~
 
 The first result is `Cubic.eq_sum_three_roots`. Search uses only the problem and result files. It does not load annotations or call a model.
@@ -20,9 +27,7 @@ The first result is `Cubic.eq_sum_three_roots`. Search uses only the problem and
 To reproduce the two lexical baselines and export every top-50 ranking:
 
 ~~~console
-uv run python -m aware.examples.math_pilot \
-  --data examples/math-results-pilot/data \
-  --output /tmp/math-pilot-rankings.json
+uv run python -m examples.math_results_pilot.pilot --output /tmp/math-pilot-rankings.json
 ~~~
 
 The baseline recalls are:
@@ -57,8 +62,7 @@ See `results/performance.json` for metrics, model and tokenizer hashes, cache me
 The cached vectors are keyed by provider URL, model ID, revision, vector format and exact text. The committed cache uses `http://127.0.0.1:18765/v1` and revision `b941bf19-mean256-v1`.
 
 ~~~console
-uv run python examples/math-results-pilot/scripts/run_benchmark.py \
-  --database examples/math-results-pilot/results/embeddings.sqlite3 \
+uv run python -m examples.math_results_pilot.run_benchmark \
   --offline --output /tmp/math-pilot-replay.json
 ~~~
 
@@ -71,7 +75,7 @@ The model weights are not committed. The local service requires Python 3.12+, be
 ~~~console
 python -m venv .venv-math-embeddings
 .venv-math-embeddings/bin/pip install \
-  -r examples/math-results-pilot/scripts/requirements-local-model.txt
+  -r examples/math_results_pilot/requirements-local-model.txt
 mkdir -p ~/.cache/aware/all-MiniLM-L6-v2
 curl -L \
   https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/tokenizer.json \
@@ -86,14 +90,14 @@ Check the hashes against `results/performance.json`. Start the local service in 
 
 ~~~console
 .venv-math-embeddings/bin/python \
-  examples/math-results-pilot/scripts/local_embedding_server.py \
+  examples/math_results_pilot/local_embedding_server.py \
   --model-dir ~/.cache/aware/all-MiniLM-L6-v2
 ~~~
 
 In another terminal, generate a cold cache:
 
 ~~~console
-uv run python examples/math-results-pilot/scripts/run_benchmark.py \
+uv run python -m examples.math_results_pilot.run_benchmark \
   --database /tmp/math-pilot-cold.sqlite3 \
   --output /tmp/math-pilot-cold.json
 ~~~
@@ -101,19 +105,17 @@ uv run python examples/math-results-pilot/scripts/run_benchmark.py \
 Then stop the server and verify that the same database works offline:
 
 ~~~console
-uv run python examples/math-results-pilot/scripts/run_benchmark.py \
+uv run python -m examples.math_results_pilot.run_benchmark \
   --database /tmp/math-pilot-cold.sqlite3 --offline \
   --output /tmp/math-pilot-warm.json
 ~~~
 
 The local model truncates inputs to 256 tokens. In the recorded run, 350 of 836 unique texts exceeded that limit. The benchmark records a 384-dimensional output and model-file hashes. It does not validate whether a retrieved declaration is mathematically sufficient or whether its proof is correct.
 
-## Validate the dataset and software
+## Test the example
 
 ~~~console
-uv run pytest -q tests/unit/test_math_pilot.py tests/integration/test_math_workflow.py
-uv run ruff check src tests
-uv run mypy
+uv run pytest -q tests/examples/test_math_results_pilot.py
 ~~~
 
 The wider testing and benchmark framework is documented in [Testing, benchmarking and evaluation](../../docs/testing-and-evaluation.md). The root README describes AWARE's workflow, recovery and evaluation APIs.

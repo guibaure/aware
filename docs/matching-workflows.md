@@ -86,8 +86,8 @@ Use an existing pipeline as the first positional argument to reuse its
 preparation and retriever. The first output is then called `initial` and the
 query is the projected source. New stages run before the pipeline's existing
 matcher and reranker. For example, run
-`uv run python -m aware.examples.hybrid` or import
-[hybrid_search](../src/aware/examples/hybrid.py). Supply a semantic similarity
+`uv run python -m examples.hybrid_search`, or copy
+[hybrid_search](../examples/hybrid_search.py). Supply a semantic similarity
 function and a client accepting the query and a shortlist mapping IDs to text.
 The demo uses deterministic substitutes and makes no network requests.
 
@@ -142,13 +142,13 @@ the order while the scores retain their fusion values. An empty catalogue
 causes no requests. The timeout applies to socket operations. Calls can incur
 charges and have no automatic retries.
 
-To use the Lean adapter, import `load_pilot, pipeline` from
-`aware.examples.math_pilot`, pass `initial=pipeline(True)` to
+To search the Lean example, import `load_pilot, pipeline` from
+`examples.math_results_pilot.pilot`, pass `initial=pipeline(True)` to
 `model_workflow` and supply the following inputs. The initial pipeline uses
 its own limit of 50. Only use a provider authorised to process these texts.
 
 ```python
-from aware.examples.math_pilot import load_pilot, pipeline
+from examples.math_results_pilot.pilot import DATA, load_pilot, pipeline
 
 flow = model_workflow(
     client,
@@ -156,7 +156,7 @@ flow = model_workflow(
     embedding_model=os.environ["EMBEDDING_MODEL"],
     ranking_model=os.environ["RANKING_MODEL"],
 )
-pilot = load_pilot("examples/math-results-pilot/data")
+pilot = load_pilot(DATA)
 problem = pilot.problems["math-001"]
 result = flow.run(
     {k: row["formal_type"] for k, row in pilot.results.items()},

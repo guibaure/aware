@@ -35,7 +35,7 @@ A new run reuses completed cases. An uncertain case must be resolved with a veri
 
 Use `paired_comparison` for per-case comparisons. `compare_baseline` rejects reports that use different datasets, case sets, workflows or evaluators. `validate_predeployment` checks explicit metric bounds and fails when a required value is missing or undefined.
 
-This benchmark API compares configuration outputs and safely resumes work. It does not claim statistically significant results or provide a general wall-clock performance harness. Record latency, hardware, cache state and model revisions in a separate experiment report. The mathematical example does this in [its performance report](../examples/math-results-pilot/results/performance.json).
+This benchmark API compares configuration outputs and safely resumes work. It does not claim statistically significant results or provide a general wall-clock performance harness. Record latency, hardware, cache state and model revisions in a separate experiment report. The mathematical example does this in [its performance report](../examples/math_results_pilot/results/performance.json).
 
 ## Measure retrieval quality
 
@@ -43,7 +43,7 @@ Matching evaluation needs an ordered list of candidate IDs and known relevant ID
 
 The metric measures retrieval of direct theorem or axiom references in the supplied Lean proof. It does not prove that the declaration is mathematically necessary. An absent annotation remains unknown. The pilot has no held-out split and is not representative of the mathematical literature.
 
-The full corpus, ranking methods, exact baseline results and embedding-cache experiment are in the [Math Results Pilot](../examples/math-results-pilot/README.md).
+The full corpus, ranking methods, exact baseline results and embedding-cache experiment are in the [Math Results Pilot](../examples/math_results_pilot/README.md).
 
 ## Keep reports reproducible
 

@@ -45,7 +45,7 @@ packages = ["src/aware"]
 addopts = ["--strict-config", "--strict-markers"]
 filterwarnings = ["error"]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 
 [tool.coverage.run]
 branch = true
@@ -58,12 +58,16 @@ skip_covered = true
 
 [tool.ruff]
 line-length = 100
-src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]
 
 [tool.mypy]
-files = ["src"]
+files = ["src", "examples"]
 python_version = "3.11"
 strict = true
+
+[[tool.mypy.overrides]]
+# Optional packages of the local embedding server, listed in its requirements file.
+module = ["numpy", "onnxruntime", "tokenizers"]
+ignore_missing_imports = true
