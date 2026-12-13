@@ -5,7 +5,7 @@ import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Protocol, cast
 
@@ -206,7 +206,7 @@ class PipelineSpec:
                 object.__setattr__(self, name, ComponentSelection(selection))
 
 
-class StageOutcome(str, Enum):
+class StageOutcome(StrEnum):
     COMPLETED = "completed"
     SKIPPED = "skipped"
     EMPTY = "empty"
@@ -215,7 +215,7 @@ class StageOutcome(str, Enum):
     FAILED = "failed"
 
 
-class PipelineOutcome(str, Enum):
+class PipelineOutcome(StrEnum):
     COMPLETED = "completed"
     EMPTY_RETRIEVAL = "empty_retrieval"
     MATCH_REJECTED = "match_rejected"
