@@ -3,9 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from aware.examples.math_pilot import evaluate, pipeline
+from examples.math_results_pilot.pilot import evaluate, pipeline
 
-ROOT = Path(__file__).resolve().parents[2] / "examples/math-results-pilot/data"
+ROOT = Path(__file__).resolve().parents[2] / "examples/math_results_pilot/data"
 
 
 @pytest.mark.parametrize("weighted,expected", [(False, 0.32451349), (True, 0.41376648)])

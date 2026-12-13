@@ -16,8 +16,7 @@ failures.
 | `aware.storage` | Codec and store protocols, plus the SQLite implementations. |
 | `aware.evaluation` | Cases, results, metrics and paired comparisons. |
 | `aware.benchmark` | `BenchmarkRunner`, baseline comparison, pre-deployment validation. |
-| `aware.matching` | Candidate matching: pipelines, ordered workflows, scoring, fusion, lexical retrieval and SQLite catalogue/vector cache. |
-| `aware.examples` | Document review, casting, hybrid model calls and the Math Results Pilot. |
+| `aware.matching` | Candidate matching: pipelines, ordered workflows, scoring, fusion, lexical retrieval, SQLite catalogue/vector cache and an optional HTTP model adapter. |
 
 ## Workflows
 

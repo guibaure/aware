@@ -7,11 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from aware.examples.document_review import Document, ReviewRule, document_pipeline
-from aware.examples.math_pilot import load_pilot
 from aware.matching import BuilderPreparation, MatchingWorkflow
+from examples.document_review import Document, ReviewRule, document_pipeline
+from examples.math_results_pilot.pilot import load_pilot
 
-ROOT = Path(__file__).resolve().parents[2] / "examples/math-results-pilot/data"
+REPOSITORY = Path(__file__).resolve().parents[2]
+ROOT = REPOSITORY / "examples/math_results_pilot/data"
 
 
 def test_documents():
@@ -56,7 +57,8 @@ def test_rankings_reference(monkeypatch):
 
 def cli(root, *args):
     return subprocess.run(
-        [sys.executable, "-m", "aware.examples.math_pilot", "--data", str(root), *args],
+        [sys.executable, "-m", "examples.math_results_pilot.pilot", "--data", str(root), *args],
+        cwd=REPOSITORY,
         capture_output=True,
         text=True,
     )
@@ -119,7 +121,7 @@ def test_bad_data(tmp_path, filename, field):
 
 
 def test_hybrid_shortlist():
-    from aware.examples.hybrid import hybrid_search
+    from examples.hybrid_search import hybrid_search
 
     def rank(query, items):
         assert query == "bike"

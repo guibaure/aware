@@ -56,12 +56,7 @@ The matching workflow supports any number of ordered search, fusion, filter and 
 
 ## Examples
 
-| Example | What it demonstrates |
-| --- | --- |
-| [Math Results Pilot](examples/math-results-pilot/README.md) | A real 50-problem Lean dataset, versioned candidates, measured lexical and embedding results, and a prefilled SQLite cache. |
-| [Matching workflows](docs/matching-workflows.md) | Application-owned scoring and eligibility, multi-stage retrieval, fusion, API callbacks and cache configuration. |
-| Document review | [Runnable workflow](src/aware/examples/document_review.py) with matching, branching, approval and evaluation. |
-| Casting | [Prediction-backed matching](src/aware/examples/casting.py). |
+The [examples folder](examples/README.md) holds four, from a document review with simulated approval to a measured retrieval benchmark on 50 Lean theorems.
 
 ## Testing, benchmarking and evaluation
 
@@ -72,7 +67,7 @@ AWARE distinguishes implementation tests, reference-based evaluation and resumab
 - Use `BenchmarkRunner` to compare configurations, persist case results and resume interrupted campaigns.
 - Use `compare_baseline`, `paired_comparison` and `validate_predeployment` to assess a candidate workflow.
 
-The complete [testing, benchmarking and evaluation guide](docs/testing-and-evaluation.md) explains the APIs and their limits. The [Math Results Pilot report](examples/math-results-pilot/results/performance.json) records actual Recall@K measurements, local embedding model details, cache calls and timings.
+The complete [testing, benchmarking and evaluation guide](docs/testing-and-evaluation.md) explains the APIs and their limits. The [Math Results Pilot report](examples/math_results_pilot/results/performance.json) records actual Recall@K measurements, local embedding model details, cache calls and timings.
 
 ## Development checks
 
@@ -96,4 +91,4 @@ CI checks Python 3.11 through 3.15. The coverage threshold is 85%.
 
 ## Licence
 
-AWARE's library code uses the [MIT licence](LICENSE). The Math Results Pilot includes third-party source material with component-specific terms. See [the dataset card](examples/math-results-pilot/data/README.md) and `sources.json` before redistributing corpus files. The library licence does not relicense the dataset.
+AWARE's library code uses the [MIT licence](LICENSE). The Math Results Pilot includes third-party source material with component-specific terms. See [the dataset card](examples/math_results_pilot/data/README.md) and `sources.json` before redistributing corpus files. The library licence does not relicense the dataset.
