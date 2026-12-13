@@ -12,9 +12,9 @@ from contextlib import closing
 from pathlib import Path
 
 from aware.examples.math_pilot import load_pilot, pipeline
-from aware.examples.model_api import ModelAPI, model_workflow
 from aware.matching.catalogue import SQLiteCatalogue
 from aware.matching.contracts import PipelineOutcome
+from aware.matching.model_api import ModelAPI, model_workflow
 
 CASE_ROOT = Path(__file__).resolve().parents[1]
 MODEL_ID = "sentence-transformers/all-MiniLM-L6-v2"
