@@ -30,8 +30,9 @@ uv run pytest --cov
 - **Style.** Ruff checks and formats the code with a line length of 100.
 - **Types.** `mypy --strict` must pass. Prefer a precise type over a cast; use a cast only
   for a value that an earlier check already guarantees.
-- **Tests.** Coverage must stay at or above 85 %. Put in-memory tests in `tests/unit/` and
-  tests that use SQLite, legacy databases or the examples in `tests/integration/`.
+- **Tests.** Coverage must stay at or above 85 %. `tests/unit/` checks the logic of one
+  module, `tests/integration/` checks storage, databases written by earlier versions and
+  HTTP, and `tests/examples/` checks the examples. The first two mirror `src/aware/`.
 - **Behaviour.** Do not edit an existing test to make it pass. If a test fails, the code is
   the first suspect; say so in your pull request if you believe the test is wrong.
 
