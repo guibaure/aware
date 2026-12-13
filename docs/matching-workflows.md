@@ -107,7 +107,7 @@ follow input order. For preparation that depends on the entire batch, use
 
 ## Optional embedding and chat APIs
 
-The [HTTP adapter](../src/aware/examples/model_api.py) uses the standard library.
+The [HTTP adapter](../src/aware/matching/model_api.py) uses the standard library.
 It supports OpenAI-compatible endpoints for embeddings and chat completions
 with JSON object output. Choose a trusted base URL including the API prefix
 (e.g. `https://api.openai.com/v1`). HTTPS is required except on loopback.
@@ -116,7 +116,7 @@ Set the environment variables in your application or secret manager.
 ```python
 import os
 
-from aware.examples.model_api import ModelAPI, model_workflow
+from aware.matching.model_api import ModelAPI, model_workflow
 from aware.matching import PipelineOutcome
 
 client = ModelAPI(os.environ["MODEL_BASE_URL"], os.environ["MODEL_API_KEY"], timeout=30)

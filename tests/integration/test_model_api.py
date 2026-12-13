@@ -4,8 +4,8 @@ from threading import Thread
 
 import pytest
 
-from aware.examples.model_api import ModelAPI, model_workflow, semantic_stage
 from aware.matching import MatchingWorkflow, PipelineOutcome
+from aware.matching.model_api import ModelAPI, model_workflow, semantic_stage
 
 
 @pytest.fixture
