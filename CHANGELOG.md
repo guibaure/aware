@@ -21,8 +21,8 @@ All notable changes are recorded here. The format follows
 - Matching pipelines with preparation, retrieval, matching and reranking, per-stage
   outcomes and traces, and refined and fusion retrievers.
 - Examples: document review and casting.
-- Typed package (`py.typed`), `mypy --strict`, Ruff, and a CI workflow for Python 3.10
-  to 3.14.
+- Typed package (`py.typed`), `mypy --strict`, Ruff, and a CI workflow for Python 3.11
+  to 3.15.
 - Ordered matching workflows with custom scoring, reciprocal-rank fusion, validated model
   reranking and eligibility filtering.
 - Optional OpenAI-compatible embedding and reranking adapter with persistent SQLite
