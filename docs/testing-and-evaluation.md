@@ -14,7 +14,7 @@ uv run mypy
 uv run pytest --cov
 ~~~
 
-CI runs the test suite on Python 3.11 through 3.15. Coverage must meet the 85% threshold in `pyproject.toml`. Unit tests cover isolated contracts and logic. Integration tests exercise SQLite stores, workflow examples and complete matching cases.
+CI runs the test suite on Python 3.11 through 3.15. Coverage must meet the 85% threshold in `pyproject.toml`. Unit tests check the logic of one module. Integration tests exercise the SQLite stores, databases written by earlier versions and the HTTP adapter. Every example has its own tests.
 
 ## Evaluate outputs
 

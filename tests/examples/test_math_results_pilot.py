@@ -7,27 +7,28 @@ from pathlib import Path
 
 import pytest
 
-from aware.matching import BuilderPreparation, MatchingWorkflow
-from examples.document_review import Document, ReviewRule, document_pipeline
-from examples.math_results_pilot.pilot import load_pilot
+from aware.matching import BuilderPreparation
+from examples.math_results_pilot.pilot import evaluate, load_pilot, pipeline
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 ROOT = REPOSITORY / "examples/math_results_pilot/data"
 
 
-def test_documents():
-    flow = MatchingWorkflow(document_pipeline())
-    rules = {k: ReviewRule(k) for k in ("privacy", "security")}
-    rows = flow.run_batch(
-        rules,
-        [
-            Document("d1", "security privacy"),
-            Document("d2", "security privacy"),
-            Document("d3", "expense"),
-        ],
-        excluded_by_id={"d2": ["privacy"]},
-    )
-    assert [r.candidates.identities for r in rows] == [("privacy", "security"), ("security",), ()]
+@pytest.mark.parametrize("weighted,expected", [(False, 0.32451349), (True, 0.41376648)])
+def test_pilot(weighted, expected):
+    report = evaluate(ROOT, weighted)
+    assert report["macro_recall"][50] == pytest.approx(expected)
+    assert len(report["rankings"]) == 50
+    for line in (ROOT / "problems.jsonl").read_text(encoding="utf8").splitlines():
+        problem = json.loads(line)
+        ids = {item["id"] for item in report["rankings"][problem["id"]]}
+        assert len(ids) == 50
+        assert ids.isdisjoint(problem["candidate_exclusions"])
+
+
+def test_ties_keep_versioned_ids():
+    result = pipeline(True).run({"b": "Nat.add", "a": "Nat.add"}, "Nat.add")
+    assert result.candidates.identities == ("a", "b")
 
 
 def test_rankings_reference(monkeypatch):
@@ -118,16 +119,3 @@ def test_bad_data(tmp_path, filename, field):
     manifest.write_text(json.dumps(meta))
     with pytest.raises(ValueError):
         load_pilot(tmp_path).references()
-
-
-def test_hybrid_shortlist():
-    from examples.hybrid_search import hybrid_search
-
-    def rank(query, items):
-        assert query == "bike"
-        assert set(items) == {"a", "b"}
-        return ["b", "a"]
-
-    flow = hybrid_search(lambda q, v: float("bicycle" in v), rank, pool_size=1)
-    result = flow.run({"a": "bike maintenance", "b": "bicycle", "c": "cake"}, "bike")
-    assert result.candidates.identities == ("b", "a")
