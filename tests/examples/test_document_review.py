@@ -3,7 +3,14 @@ from contextlib import closing
 
 from aware import SQLiteRunStore
 from aware.benchmark import validate_predeployment
-from aware.examples.document_review import document_runner, run_demo
+from aware.matching import MatchingWorkflow
+from examples.document_review import (
+    Document,
+    ReviewRule,
+    document_pipeline,
+    document_runner,
+    run_demo,
+)
 
 
 def test_document_review_requires_approval_inside_the_subworkflow(tmp_path):
@@ -39,3 +46,18 @@ def test_document_demo_evaluates_structured_results_and_reuses_completed_cases(t
         assert connection.execute("SELECT count(*) FROM runs").fetchone() == (2,)
         states = connection.execute("SELECT step_count FROM runs ORDER BY step_count").fetchall()
     assert states == [(3,), (4,)]
+
+
+def test_documents():
+    flow = MatchingWorkflow(document_pipeline())
+    rules = {k: ReviewRule(k) for k in ("privacy", "security")}
+    rows = flow.run_batch(
+        rules,
+        [
+            Document("d1", "security privacy"),
+            Document("d2", "security privacy"),
+            Document("d3", "expense"),
+        ],
+        excluded_by_id={"d2": ["privacy"]},
+    )
+    assert [r.candidates.identities for r in rows] == [("privacy", "security"), ("security",), ()]

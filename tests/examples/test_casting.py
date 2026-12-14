@@ -1,6 +1,6 @@
 import pytest
 
-from aware.examples.casting import (
+from examples.casting import (
     CastingBrief,
     CastingProfile,
     assess_casting,
