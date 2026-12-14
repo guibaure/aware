@@ -1,3 +1,5 @@
+"""Evaluation cases, their results and the metrics computed from them."""
+
 from __future__ import annotations
 
 import math
@@ -9,6 +11,16 @@ from typing import cast
 
 @dataclass(frozen=True)
 class EvaluationCase:
+    """An input to evaluate, with the expected answer if it is known.
+
+    Attributes:
+        case_id: Identifier, unique within the case set.
+        input: Value to give to the workflow.
+        reference: The expected answer.
+        reference_available: Whether the expected answer is known. An unlabelled case is
+            unknown, not negative.
+    """
+
     case_id: str
     input: object
     reference: object = None
@@ -21,6 +33,16 @@ class EvaluationCase:
 
 @dataclass(frozen=True)
 class EvaluationResult:
+    """The outcome of one case.
+
+    Attributes:
+        case_id: Identifier of the case.
+        status: "completed", "abstained", "rejected", "empty" or "failed".
+        prediction: The answer to compare with the reference.
+        probability: Estimated probability that a boolean reference is true.
+        metrics: Values measured on this case, by metric name.
+    """
+
     case_id: str
     status: str
     prediction: object = None
@@ -41,12 +63,29 @@ class EvaluationResult:
 
 
 def ratio(numerator: int | float, denominator: int | float) -> float | None:
+    """Divide two numbers. A zero denominator gives None."""
     return numerator / denominator if denominator else None
 
 
 def binary_metrics(
     cases: Sequence[EvaluationCase], results: Sequence[EvaluationResult]
 ) -> dict[str, int | float | None]:
+    """Count the outcomes and score boolean predictions.
+
+    Precision, recall, accuracy and the Brier score cover the completed cases that have a
+    reference. A score is None when its denominator is zero.
+
+    Args:
+        cases: The cases. Available references must be boolean.
+        results: One result per case.
+
+    Returns:
+        The counts, the denominators and the scores, by name.
+
+    Raises:
+        ValueError: If the results do not cover each case once, or if a reference or a
+            completed prediction is not boolean.
+    """
     references = {case.case_id: case for case in cases}
     if len(references) != len(cases) or len({row.case_id for row in results}) != len(results):
         raise ValueError("evaluation cases and results require unique identities")
@@ -103,6 +142,19 @@ def binary_metrics(
 def state_metrics(
     cases: Sequence[EvaluationCase], results: Sequence[EvaluationResult]
 ) -> dict[str, int | float | None]:
+    """Count the outcomes and average the metrics that the results carry.
+
+    Args:
+        cases: The cases.
+        results: One result per case.
+
+    Returns:
+        The number of cases in each status and the share of labelled cases that completed.
+        Each metric adds its mean and `<name>_denominator`, the number of results with it.
+
+    Raises:
+        ValueError: If the results do not cover each case once.
+    """
     by_case = {row.case_id: row for row in results}
     if len(by_case) != len(results) or set(by_case) != {case.case_id for case in cases}:
         raise ValueError("state results must cover each case exactly once")
@@ -134,6 +186,7 @@ CasePair = tuple[EvaluationCase, EvaluationResult, EvaluationResult]
 
 
 def metric_delta(baseline: float | None, candidate: float | None) -> float | None:
+    """Subtract the baseline from the candidate. A missing value gives None."""
     return None if baseline is None or candidate is None else candidate - baseline
 
 

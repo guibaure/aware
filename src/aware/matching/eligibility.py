@@ -13,6 +13,23 @@ def run_excluding(
     *,
     excluded_by_id: Mapping[str, Collection[str]],
 ) -> tuple[PipelineResult, ...]:
+    """Run each query against the catalogue without the records that it must not see.
+
+    Queries with the same exclusions share one batch.
+
+    Args:
+        pipeline: The pipeline to run.
+        catalogue: The records, by identifier.
+        queries: The queries, each with its own identifier.
+        excluded_by_id: Identifiers of the records to hide, by query identifier.
+
+    Returns:
+        One result per query, in order.
+
+    Raises:
+        ValueError: If a query identifier is empty, repeated or unknown, if an exclusion
+            names an unknown record, or if the pipeline returns a hidden one.
+    """
     groups: dict[frozenset[str], list[object]] = {}
     keys: dict[str, None] = {}
     for query in queries:
