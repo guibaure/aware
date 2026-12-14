@@ -18,6 +18,18 @@ from aware.matching.contracts import (
 
 @dataclass(frozen=True)
 class PreparedRepresentation:
+    """A representation, with what its builder reports about it.
+
+    A builder with nothing to report can return the bare value.
+
+    Attributes:
+        value: The representation.
+        input_identity: Identity of the input that it represents.
+        cache_provenance: Details about the cache of the builder.
+        records: Records that replace those of the catalogue. Only a catalogue builder can
+            set them.
+    """
+
     value: object
     input_identity: str = ""
     cache_provenance: Mapping[str, object] = field(default_factory=dict)
@@ -33,6 +45,17 @@ class PreparedRepresentation:
 
 @dataclass(frozen=True)
 class RepresentationBuilder:
+    """The functions that build one representation.
+
+    A function left as None means that the builder cannot serve that lifecycle.
+
+    Attributes:
+        requirement: The representation to build.
+        catalogue: Builds it from the catalogue and the context prepared so far.
+        batch_query: Builds it for a whole batch, and returns one value per query.
+        query: Builds it for one query.
+    """
+
     requirement: RepresentationRequirement
     catalogue: Callable[[object, PreparedCatalogueContext], object] | None = None
     batch_query: (
@@ -43,6 +66,20 @@ class RepresentationBuilder:
 
 
 class BuilderPreparation:
+    """A preparation component made of one builder per representation.
+
+    Builders run in the given order, so one can use the representations of those before it.
+
+    Args:
+        builders: The builders.
+        catalogue_records: Returns the records of a catalogue, by identifier.
+        query_id: Returns the identifier of a query.
+        query_projection: Returns the part of a query to expose. All of it by default.
+
+    Raises:
+        ValueError: If two builders share a representation.
+    """
+
     def __init__(
         self,
         builders: Sequence[RepresentationBuilder],
@@ -61,12 +98,22 @@ class BuilderPreparation:
         self.query_projection = query_projection or (lambda query: query)
 
     def query_id(self, query: object) -> str:
+        """Return the identifier of a query.
+
+        Raises:
+            ValueError: If it is empty or is not a string.
+        """
         value = self._query_id(query)
         if not isinstance(value, str) or not value.strip():
             raise ValueError("each query must have a non-empty query_id")
         return value
 
     def validate_requirements(self, requirements: ComponentRequirements) -> None:
+        """Check that a builder can serve each requirement in its lifecycle.
+
+        Raises:
+            ValueError: If there is none.
+        """
         for lifecycle in ("catalogue", "batch_query", "query"):
             for requirement in getattr(requirements, lifecycle):
                 builder = self._by_identity.get(requirement.identity)
@@ -78,6 +125,11 @@ class BuilderPreparation:
     def prepare_catalogue(
         self, catalogue: object, requirements: tuple[RepresentationRequirement, ...]
     ) -> PreparedCatalogueContext:
+        """Read the records and build the required catalogue representations.
+
+        Raises:
+            ValueError: If no builder can serve a requirement.
+        """
         records = self.catalogue_records(catalogue)
         context = PreparedCatalogueContext(
             catalogue,
@@ -104,6 +156,16 @@ class BuilderPreparation:
         catalogue: PreparedCatalogueContext,
         requirements: tuple[RepresentationRequirement, ...],
     ) -> tuple[PreparedQueryContext, ...]:
+        """Build the required representations for a whole batch.
+
+        Returns:
+            One context per query, in the order of the queries.
+
+        Raises:
+            TypeError: If a builder does not return a sequence.
+            ValueError: If a builder does not return one value per query, or if no builder can
+                serve a requirement.
+        """
         contexts = tuple(
             PreparedQueryContext(
                 self.query_id(query),
@@ -135,6 +197,11 @@ class BuilderPreparation:
         catalogue: PreparedCatalogueContext,
         requirements: tuple[RepresentationRequirement, ...],
     ) -> PreparedQueryContext:
+        """Add the required representations of one query to those of its batch.
+
+        Raises:
+            ValueError: If no builder can serve a requirement.
+        """
         context = replace(query, provenance=replace(query.provenance, lifecycle="query"))
         for builder in self._selected(requirements, "query"):
             result = _prepared(cast("Callable[..., object]", builder.query)(context, catalogue))

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import cast
 
-from .contracts import (
+from aware.matching.contracts import (
     Candidate,
     CandidateBatch,
     ComponentRequirements,
@@ -19,13 +19,24 @@ from .contracts import (
     StageSnapshot,
     StageTraceError,
 )
-from .eligibility import run_excluding
-from .engine import ComponentRegistry, Pipeline
-from .preparation import BuilderPreparation
+from aware.matching.eligibility import run_excluding
+from aware.matching.engine import ComponentRegistry, Pipeline
+from aware.matching.preparation import BuilderPreparation
 
 
 @dataclass(frozen=True)
 class MatchContext:
+    """What a stage receives.
+
+    Attributes:
+        query: The query.
+        catalogue: The eligible records, by identifier.
+        current: The candidates of the previous stage.
+        outputs: The candidates of every earlier stage, by stage name. `initial` is the
+            retriever of the pipeline, if there is one.
+        query_id: Identifier of the query.
+    """
+
     query: object
     catalogue: Mapping[str, object]
     current: CandidateBatch
@@ -39,7 +50,15 @@ MatchStage = Callable[[MatchContext], CandidateBatch]
 def scoring_stage(
     score: Callable[[object, object], float | None], *, top_k: int | None = None
 ) -> MatchStage:
-    """Score all eligible records. None discards a record, zero keeps it."""
+    """Score all eligible records. None discards a record, zero keeps it.
+
+    Args:
+        score: Returns the score of a record, given the query and the record.
+        top_k: Number of candidates to keep. All by default.
+
+    Raises:
+        ValueError: If `top_k` is not a positive integer.
+    """
     if top_k is not None and (type(top_k) is not int or top_k <= 0):
         raise ValueError("top_k must be a positive integer")
 
@@ -120,6 +139,17 @@ class MatchingWorkflow:
 
     Stages follow the initial retrieval and precede the pipeline matcher and reranker.
     Queries must be independent of other queries sharing the same catalogue view.
+
+    Args:
+        pipeline: The pipeline to run, or to extend with `stages`.
+        query_id: Returns the identifier of a query. Required without a pipeline, which
+            otherwise provides it.
+        stages: The stages to run in order, by name. A name cannot contain a dot.
+        eligible: Whether a query may see a record, given the query, the identifier of the
+            record and the record. By default, it may see all of them.
+
+    Raises:
+        ValueError: If the arguments are missing, invalid or contradictory.
     """
 
     def __init__(
@@ -170,6 +200,16 @@ class MatchingWorkflow:
         eligible: Callable[[object, str, object], bool] | None = None,
         top_k: int | None = None,
     ) -> MatchingWorkflow:
+        """Build a workflow with one stage, which scores all eligible records.
+
+        Args:
+            query_id: Returns the identifier of a query.
+            score: Returns the score of a record, given the query and the record. None discards
+                the record.
+            eligible: Whether a query may see a record, given the query, the identifier of the
+                record and the record.
+            top_k: Number of candidates to keep. All by default.
+        """
         return cls(
             query_id=query_id,
             stages={"score": scoring_stage(score, top_k=top_k)},
@@ -183,6 +223,20 @@ class MatchingWorkflow:
         *,
         excluded_by_id: Mapping[str, Collection[str]] | None = None,
     ) -> tuple[PipelineResult, ...]:
+        """Run the workflow for several queries.
+
+        Args:
+            catalogue: The records, by identifier.
+            queries: The queries, each with its own identifier.
+            excluded_by_id: Identifiers of the records to hide, by query identifier. They add to
+                those that `eligible` refuses.
+
+        Returns:
+            One result per query, in order.
+
+        Raises:
+            ValueError: If a query identifier or an exclusion is invalid.
+        """
         exclusions = dict(excluded_by_id or {})
         if self.eligible:
             for query in queries:
@@ -200,13 +254,36 @@ class MatchingWorkflow:
     def run(
         self, catalogue: Mapping[str, object], query: object, *, excluded: Collection[str] = ()
     ) -> PipelineResult:
+        """Run the workflow for one query.
+
+        Args:
+            catalogue: The records, by identifier.
+            query: The query.
+            excluded: Identifiers of the records to hide.
+
+        Returns:
+            The result of the query.
+
+        Raises:
+            ValueError: If the query identifier or an exclusion is invalid.
+        """
         return self.run_batch(
             catalogue, [query], excluded_by_id={self.pipeline.preparation.query_id(query): excluded}
         )[0]
 
 
 def reciprocal_rank_fusion(*sources: str, offset: int = 60) -> MatchStage:
-    """Combine named rankings without assuming comparable score scales."""
+    """Combine named rankings without assuming comparable score scales.
+
+    Each ranking adds `1 / (offset + rank)` to the score of a candidate.
+
+    Args:
+        *sources: Names of the stages to combine.
+        offset: Constant that reduces the lead of the first ranks.
+
+    Raises:
+        ValueError: If no stage is named, one is named twice, or the offset is negative.
+    """
     if not sources or len(set(sources)) != len(sources) or offset < 0:
         raise ValueError("Provide distinct rankings and a nonnegative offset")
 
@@ -222,7 +299,12 @@ def reciprocal_rank_fusion(*sources: str, offset: int = 60) -> MatchStage:
 
 
 def rerank_stage(order: Callable[[MatchContext], Sequence[str]]) -> MatchStage:
-    """Validate a local or remote ranking before accepting it."""
+    """Validate a local or remote ranking before accepting it.
+
+    Args:
+        order: Returns the identifiers of the current candidates, best first. It must list
+            each of them once.
+    """
 
     def rerank(ctx: MatchContext) -> CandidateBatch:
         if not ctx.current.candidates:

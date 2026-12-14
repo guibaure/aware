@@ -25,8 +25,7 @@ from aware.matching.preparation import (
     RepresentationBuilder,
 )
 from aware.matching.retrieval import FusionRetriever, RefinedRetriever
-
-from .workflow import (
+from aware.matching.workflow import (
     MatchContext,
     MatchingWorkflow,
     MatchStage,
@@ -36,33 +35,33 @@ from .workflow import (
 )
 
 __all__ = [
-    "reciprocal_rank_fusion",
-    "rerank_stage",
-    "MatchContext",
-    "MatchingWorkflow",
-    "MatchStage",
-    "scoring_stage",
     "BuilderPreparation",
-    "PreparedRepresentation",
-    "RepresentationBuilder",
-    "Preparation",
-    "PreparationProvenance",
-    "RepresentationRequirement",
     "Candidate",
     "CandidateBatch",
     "ComponentRegistry",
     "ComponentRequirements",
     "ComponentSelection",
     "FusionRetriever",
+    "MatchContext",
     "MatchResult",
+    "MatchStage",
+    "MatchingWorkflow",
     "Pipeline",
     "PipelineOutcome",
     "PipelineResult",
     "PipelineSpec",
+    "Preparation",
+    "PreparationProvenance",
     "PreparedCatalogueContext",
     "PreparedQueryContext",
+    "PreparedRepresentation",
     "RefinedRetriever",
+    "RepresentationBuilder",
+    "RepresentationRequirement",
     "RerankResult",
     "StageOutcome",
     "StageSnapshot",
+    "reciprocal_rank_fusion",
+    "rerank_stage",
+    "scoring_stage",
 ]

@@ -28,6 +28,18 @@ from aware.matching.lexical import lexical_pipeline
 
 @dataclass(frozen=True)
 class ModelAPI:
+    """Client of a server that implements the OpenAI API.
+
+    Attributes:
+        base_url: Address of the API, version included. It must use HTTPS, unless the server
+            runs on this machine.
+        api_key: Bearer token. An empty string sends none.
+        timeout: Longest wait for the server, in seconds.
+
+    Raises:
+        ValueError: If the address or the timeout is invalid.
+    """
+
     base_url: str
     api_key: str = field(repr=False)
     timeout: float = 30
@@ -68,6 +80,19 @@ class ModelAPI:
             conn.close()
 
     def embed(self, model: str, texts: list[str]) -> list[list[float]]:
+        """Embed some texts in one request.
+
+        Args:
+            model: Name of the embedding model.
+            texts: The texts.
+
+        Returns:
+            One vector per text, in order.
+
+        Raises:
+            RuntimeError: If the server returns another status than HTTP 200.
+            ValueError: If the response lacks a vector.
+        """
         data = self._post("embeddings", {"model": model, "input": texts})["data"]
         ordered = sorted(data, key=lambda row: row["index"])
         if [row["index"] for row in ordered] != list(range(len(texts))):
@@ -75,6 +100,14 @@ class ModelAPI:
         return [row["embedding"] for row in ordered]
 
     def reranker(self, model: str) -> MatchStage:
+        """Return a stage that asks a chat model to order the current candidates.
+
+        The stage sends the query and the records of the candidates to the server.
+
+        Args:
+            model: Name of the chat model.
+        """
+
         def order(ctx: MatchContext) -> Sequence[str]:
             keys = ctx.current.identities
             prompt = {"query": ctx.query, "documents": [ctx.catalogue[k] for k in keys]}
@@ -125,7 +158,19 @@ def semantic_stage(
     cache_queries: bool = True,
     space: str = "",
 ) -> MatchStage:
-    """Rank eligible texts by cosine similarity, embedding each query once."""
+    """Rank eligible texts by cosine similarity, embedding each query once.
+
+    Args:
+        embed: Returns one vector per text, in order.
+        top_k: Number of candidates to keep.
+        batch_size: Largest number of texts in a call to `embed`.
+        store: Where to cache the vectors. None disables the cache.
+        cache_queries: Whether to cache the vectors of queries too.
+        space: Identity of the embedding space. A store requires it.
+
+    Raises:
+        ValueError: If a limit is not a positive integer, or the space is missing.
+    """
     if any(type(x) is not int or x < 1 for x in (top_k, batch_size)):
         raise ValueError("Expected positive integer limits")
 
@@ -181,7 +226,24 @@ def model_workflow(
     batch_size: int = 32,
     initial: Pipeline | None = None,
 ) -> MatchingWorkflow:
-    """Cache query and document vectors by provider, model, revision and exact text."""
+    """Build a hybrid search: lexical and semantic rankings, fused, then reranked if asked.
+
+    Cache query and document vectors by provider, model, revision and exact text.
+
+    Args:
+        client: The model server.
+        embedding_model: Name of the embedding model.
+        ranking_model: Name of the chat model that reranks the candidates. None skips this
+            stage.
+        store: Where to cache the vectors. By default, the file that AWARE_EMBEDDING_CACHE
+            names, or `~/.cache/aware/embeddings.sqlite3`.
+        cache_queries: Whether to cache the vectors of queries too.
+        cache: Whether to cache any vector.
+        revision: Version of the model. A new value ignores the vectors cached before.
+        pool_size: Number of candidates that each ranking keeps.
+        batch_size: Largest number of texts in an embedding request.
+        initial: Pipeline to use as the lexical ranking, in place of the default one.
+    """
     if not cache:
         store = None
     elif store is None:

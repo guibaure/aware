@@ -1,3 +1,5 @@
+"""Retrievers made from other retrievers."""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
@@ -16,6 +18,12 @@ from aware.matching.contracts import (
 
 
 class CandidateAssessor(Protocol):
+    """Rescores or filters the candidates of a retriever. It cannot add any.
+
+    Attributes:
+        requirements: The representations that the component reads.
+    """
+
     requirements: ComponentRequirements
 
     def assess(
@@ -23,7 +31,9 @@ class CandidateAssessor(Protocol):
         query: PreparedQueryContext,
         catalogue: PreparedCatalogueContext,
         candidates: CandidateBatch,
-    ) -> CandidateBatch: ...
+    ) -> CandidateBatch:
+        """Return the retained candidates, best first."""
+        ...
 
 
 def _requirements(component: object, name: str) -> ComponentRequirements:
@@ -34,6 +44,18 @@ def _requirements(component: object, name: str) -> ComponentRequirements:
 
 
 class RefinedRetriever:
+    """Retrieves with one component, then assesses the first candidates with another.
+
+    Args:
+        generator: Proposes the candidates.
+        assessor: Rescores or filters them.
+        pool_limit: Number of candidates to assess.
+
+    Raises:
+        ValueError: If the limit is not positive, or a component does not implement its
+            contract.
+    """
+
     def __init__(self, generator: Retriever, assessor: CandidateAssessor, *, pool_limit: int):
         if pool_limit <= 0:
             raise ValueError("refined retrieval pool limit must be positive")
@@ -56,6 +78,12 @@ class RefinedRetriever:
         query: PreparedQueryContext,
         catalogue: PreparedCatalogueContext,
     ) -> CandidateBatch:
+        """Return the assessed candidates, with a snapshot of each step.
+
+        Raises:
+            StageTraceError: If the assessor fails or adds a candidate, or if a component does
+                not return a CandidateBatch.
+        """
         try:
             generated = self.generator.retrieve(query, catalogue)
         except StageTraceError as exc:
@@ -131,6 +159,18 @@ class RefinedRetriever:
 
 
 class FusionRetriever:
+    """Runs several retrievers and fuses their rankings.
+
+    Args:
+        children: The retrievers, by name.
+        fusion: Combines the batches, given by retriever name, into one. It cannot add
+            candidates.
+
+    Raises:
+        ValueError: If there is no retriever, a name is empty, or a component does not
+            implement its contract.
+    """
+
     def __init__(
         self,
         children: Mapping[str, Retriever],
@@ -153,6 +193,11 @@ class FusionRetriever:
         query: PreparedQueryContext,
         catalogue: PreparedCatalogueContext,
     ) -> CandidateBatch:
+        """Return the fused candidates, with a snapshot of each retriever.
+
+        Raises:
+            StageTraceError: If a retriever or the fusion fails, or returns an invalid batch.
+        """
         generated = {}
         snapshots: list[StageSnapshot] = []
         for name, child in self.children.items():

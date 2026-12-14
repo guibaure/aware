@@ -11,6 +11,15 @@ from aware.contracts import Branch, State, Step, Subworkflow, WorkflowDefinition
 
 @dataclass(frozen=True)
 class CompiledBranch(Generic[State]):
+    """A branch whose targets are qualified step names.
+
+    Attributes:
+        name: Qualified name of the branch.
+        choose: Returns one of the declared targets, or None to leave the workflow.
+        targets: Qualified name of the step to which each declared target leads.
+        exit_step: Step to run when `choose` returns None. None ends the run.
+    """
+
     name: str
     choose: Callable[[State], str | None]
     targets: Mapping[str, str]
@@ -19,6 +28,13 @@ class CompiledBranch(Generic[State]):
 
 @dataclass(frozen=True)
 class CompiledWorkflow(Generic[State]):
+    """One flat graph, without subworkflows.
+
+    Attributes:
+        start: Qualified name of the first step.
+        steps: Every step and branch, with qualified transitions.
+    """
+
     start: str
     steps: tuple[Step | CompiledBranch[State], ...]
 
@@ -26,6 +42,19 @@ class CompiledWorkflow(Generic[State]):
 def compile_workflow(
     definition: WorkflowDefinition[State], tools: Collection[str]
 ) -> CompiledWorkflow[State]:
+    """Expand the subworkflows of a definition into one graph.
+
+    Args:
+        definition: The workflow to compile.
+        tools: Names of the available tools.
+
+    Returns:
+        The graph. A step of a subworkflow is named `subworkflow/step`.
+
+    Raises:
+        ValueError: If a workflow contains itself, two steps get the same qualified name,
+            or a step uses an unknown tool.
+    """
     names: set[str] = set()
     entries: dict[str, str] = {}
     steps: list[Step | CompiledBranch[State]] = []

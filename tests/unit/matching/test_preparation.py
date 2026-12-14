@@ -102,7 +102,7 @@ def test_invalid_ids_are_rejected_before_any_preparation(ids):
         catalogue_records=lambda source: calls.append("catalogue") or {},
         query_id=lambda query: query,
     )
-    with pytest.raises(ValueError, match="duplicate|non-empty"):
+    with pytest.raises(ValueError, match=r"duplicate|non-empty"):
         _pipeline(preparation).run_batch(object(), ids)
     assert calls == []
 
