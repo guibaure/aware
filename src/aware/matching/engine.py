@@ -1,3 +1,5 @@
+"""Build pipelines from registered components, and run them on batches of queries."""
+
 from __future__ import annotations
 
 import time
@@ -35,6 +37,17 @@ def _component_requirements(component: object, kind: str) -> ComponentRequiremen
 
 
 class ComponentRegistry:
+    """The factories that build the components of a pipeline.
+
+    A factory takes the parameters of a selection and returns a component.
+
+    Args:
+        preparations: Factories of preparation components, by name.
+        retrievers: Factories of retrievers, by name.
+        matchers: Factories of matchers, by name.
+        rerankers: Factories of rerankers, by name.
+    """
+
     def __init__(
         self,
         *,
@@ -51,6 +64,19 @@ class ComponentRegistry:
         }
 
     def build(self, kind: str, selection: ComponentSelection) -> object:
+        """Build a component.
+
+        Args:
+            kind: "preparation", "retriever", "matcher" or "reranker".
+            selection: Name of the component, and its parameters.
+
+        Returns:
+            The component.
+
+        Raises:
+            ValueError: If the name is unknown, the factory fails, or the component does not
+                implement the contract of its kind.
+        """
         try:
             factory = self._factories[kind][selection.name]
         except KeyError as exc:
@@ -84,6 +110,20 @@ class ComponentRegistry:
 
 
 class Pipeline:
+    """Runs preparation, retrieval, matching and reranking, in that order.
+
+    An error in a component does not propagate. The result of each affected query names
+    the stage that failed.
+
+    Args:
+        spec: The components to use.
+        registry: The factories that build them.
+
+    Raises:
+        ValueError: If a component cannot be built, or if preparation cannot supply a
+            representation that another component requires.
+    """
+
     def __init__(self, spec: PipelineSpec, registry: ComponentRegistry):
         if not isinstance(spec.preparation, ComponentSelection):
             raise ValueError("PipelineSpec requires a preparation component")
@@ -120,10 +160,31 @@ class Pipeline:
         self.preparation.validate_requirements(self.requirements)
 
     def run(self, catalogue: object, query: object) -> PipelineResult:
+        """Run the pipeline for one query.
+
+        Args:
+            catalogue: The catalogue, in the form that the preparation component expects.
+            query: The query.
+
+        Returns:
+            The result of the query.
+        """
         batch = self.run_batch(catalogue, (query,))
         return batch.results[0]
 
     def run_batch(self, catalogue: object, queries: Sequence[object]) -> PipelineBatchResult:
+        """Run the pipeline for several queries, and prepare the catalogue once.
+
+        Args:
+            catalogue: The catalogue, in the form that the preparation component expects.
+            queries: The queries, each with its own identifier.
+
+        Returns:
+            One result per query, in order, and the duration of the shared preparation.
+
+        Raises:
+            ValueError: If a query identifier is empty or repeated.
+        """
         raw_queries = tuple(queries)
         if not raw_queries:
             return PipelineBatchResult(())

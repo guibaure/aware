@@ -1,3 +1,5 @@
+"""Storage contracts for runs and benchmarks, with their SQLite implementations."""
+
 from __future__ import annotations
 
 import json
@@ -11,20 +13,49 @@ State = TypeVar("State")
 
 
 class WorkflowCodec(Protocol[State]):
-    def encode(self, value: State) -> str: ...
+    """Converts values to text for storage, and back."""
 
-    def decode(self, value: str) -> State: ...
+    def encode(self, value: State) -> str:
+        """Return the text that represents a value."""
+        ...
+
+    def decode(self, value: str) -> State:
+        """Return the value that a text represents."""
+        ...
 
 
 class JsonCodec(Generic[State]):
+    """Represents values as JSON. Tuples come back as lists."""
+
     def encode(self, value: State) -> str:
+        """Return a value as JSON.
+
+        Raises:
+            TypeError: If part of the value has no JSON form.
+            ValueError: If the value contains NaN or an infinity.
+        """
         return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
     def decode(self, value: str) -> State:
+        """Return the value that a JSON text represents."""
         return cast(State, json.loads(value))
 
 
 class RunRecord(TypedDict):
+    """The checkpoint of a run.
+
+    Attributes:
+        run_id: Identifier of the run.
+        workflow_id: Identity of the workflow or the driver.
+        status: "ready" between two steps, otherwise a status of RunResult.
+        state: The encoded state.
+        step_count: Number of tools completed and branches evaluated.
+        next_step: Qualified name of the next step. None at the end, or with a driver.
+        pending_tool: Tool that waits for an answer, or that failed.
+        approved: 1 if the pending tool is approved, otherwise 0.
+        error: Reason why the run stopped, or an empty string.
+    """
+
     run_id: str
     workflow_id: str
     status: str
@@ -37,6 +68,14 @@ class RunRecord(TypedDict):
 
 
 class RunEvent(TypedDict):
+    """One entry in the trace of a run.
+
+    Attributes:
+        step_count: Step count when the event was recorded.
+        tool: Name of the tool or of the branch.
+        outcome: What happened, such as "approved", "completed" or "failed".
+    """
+
     step_count: int
     tool: str
     outcome: str
@@ -45,16 +84,44 @@ class RunEvent(TypedDict):
 class RunStore(Protocol):
     """Store encoded checkpoints; save must commit the row and event atomically."""
 
-    def create(self, row: RunRecord) -> None: ...
+    def create(self, row: RunRecord) -> None:
+        """Insert a new run."""
+        ...
 
-    def load(self, run_id: str) -> RunRecord: ...
+    def load(self, run_id: str) -> RunRecord:
+        """Return the checkpoint of a run.
 
-    def save(self, row: RunRecord, *, event: tuple[str, str] | None = None) -> None: ...
+        Raises:
+            KeyError: If the run is unknown.
+        """
+        ...
 
-    def events(self, run_id: str) -> tuple[RunEvent, ...]: ...
+    def save(self, row: RunRecord, *, event: tuple[str, str] | None = None) -> None:
+        """Replace the checkpoint of a run.
+
+        Args:
+            row: The new checkpoint.
+            event: Tool and outcome to add to the trace, if any.
+        """
+        ...
+
+    def events(self, run_id: str) -> tuple[RunEvent, ...]:
+        """Return the trace of a run, oldest event first."""
+        ...
 
 
 class CampaignRecord(NamedTuple):
+    """What must stay the same for a campaign to resume.
+
+    Attributes:
+        campaign_id: Identifier of the campaign.
+        dataset_id: Name and version of the dataset.
+        case_fingerprint: SHA-256 of the cases.
+        workflow_id: Name and version of the evaluated workflow.
+        evaluator_id: Name and version of the evaluator.
+        configurations: SHA-256 of each configuration by name, as a JSON object.
+    """
+
     campaign_id: str
     dataset_id: str
     case_fingerprint: str
@@ -65,6 +132,14 @@ class CampaignRecord(NamedTuple):
 
 @dataclass(frozen=True)
 class CaseReservation:
+    """The answer to a request to run a case.
+
+    Attributes:
+        claimed: Whether the caller now holds the case and must run it.
+        status: "completed" once a result is stored, "uncertain" before.
+        result: The encoded result, or None.
+    """
+
     claimed: bool
     status: str
     result: str | None
@@ -83,7 +158,9 @@ class BenchmarkStore(Protocol):
 
     def record_result(
         self, campaign_id: str, configuration: str, case_id: str, result: str
-    ) -> None: ...
+    ) -> None:
+        """Store the encoded result of a reserved case."""
+        ...
 
     def resolve(
         self, campaign_id: str, configuration: str, case_id: str, *, result: str | None
@@ -93,6 +170,12 @@ class BenchmarkStore(Protocol):
 
 
 class SQLiteRunStore:
+    """Keeps runs and their events in a SQLite file.
+
+    Args:
+        path: The database file. It is created if needed, with its parent folders.
+    """
+
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -111,6 +194,11 @@ class SQLiteRunStore:
             """)
 
     def create(self, row: RunRecord) -> None:
+        """Insert a new run.
+
+        Raises:
+            sqlite3.IntegrityError: If the identifier is already in use.
+        """
         with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute(
                 "INSERT INTO runs VALUES (:run_id,:workflow_id,:status,:state,:step_count,"
@@ -119,6 +207,11 @@ class SQLiteRunStore:
             )
 
     def load(self, run_id: str) -> RunRecord:
+        """Return the checkpoint of a run.
+
+        Raises:
+            KeyError: If the run is unknown.
+        """
         with closing(sqlite3.connect(self.path)) as connection:
             connection.row_factory = sqlite3.Row
             row = connection.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -127,6 +220,12 @@ class SQLiteRunStore:
         return cast(RunRecord, dict(row))
 
     def save(self, row: RunRecord, *, event: tuple[str, str] | None = None) -> None:
+        """Replace the checkpoint of a run, and add the event in the same transaction.
+
+        Args:
+            row: The new checkpoint.
+            event: Tool and outcome to add to the trace, if any.
+        """
         with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute(
                 "UPDATE runs SET status=:status,state=:state,step_count=:step_count,"
@@ -141,6 +240,7 @@ class SQLiteRunStore:
                 )
 
     def events(self, run_id: str) -> tuple[RunEvent, ...]:
+        """Return the trace of a run, oldest event first."""
         with closing(sqlite3.connect(self.path)) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
@@ -150,6 +250,12 @@ class SQLiteRunStore:
 
 
 class SQLiteBenchmarkStore:
+    """Keeps campaigns and the outcome of each case in a SQLite file.
+
+    Args:
+        path: The database file. It is created if needed, with its parent folders.
+    """
+
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,6 +275,11 @@ class SQLiteBenchmarkStore:
             """)
 
     def register(self, campaign: CampaignRecord) -> None:
+        """Insert a campaign, or check that the stored one is identical.
+
+        Raises:
+            ValueError: If the stored campaign differs.
+        """
         with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute("INSERT OR IGNORE INTO campaigns VALUES (?,?,?,?,?,?)", campaign)
             recorded = connection.execute(
@@ -178,6 +289,7 @@ class SQLiteBenchmarkStore:
                 raise ValueError("campaign identity or configurations changed during resume")
 
     def reserve(self, campaign_id: str, configuration: str, case_id: str) -> CaseReservation:
+        """Reserve a case, or return the outcome already stored for it."""
         with closing(sqlite3.connect(self.path)) as connection, connection:
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO outcomes VALUES (?,?,?,?,?)",
@@ -194,6 +306,7 @@ class SQLiteBenchmarkStore:
     def record_result(
         self, campaign_id: str, configuration: str, case_id: str, result: str
     ) -> None:
+        """Store the encoded result of a reserved case."""
         with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute(
                 "UPDATE outcomes SET status='completed',result=? "
@@ -204,6 +317,18 @@ class SQLiteBenchmarkStore:
     def resolve(
         self, campaign_id: str, configuration: str, case_id: str, *, result: str | None
     ) -> None:
+        """Settle an uncertain case.
+
+        Args:
+            campaign_id: Identifier of the campaign.
+            configuration: Name of the configuration.
+            case_id: Identifier of the case.
+            result: The encoded result. None removes the reservation, so that the case runs
+                again.
+
+        Raises:
+            ValueError: If the case is not uncertain.
+        """
         with closing(sqlite3.connect(self.path)) as connection, connection:
             row = connection.execute(
                 "SELECT status FROM outcomes WHERE campaign_id=? AND configuration=? AND case_id=?",
