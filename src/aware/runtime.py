@@ -1,3 +1,5 @@
+"""Run workflows one saved step at a time."""
+
 from __future__ import annotations
 
 import hashlib
@@ -30,6 +32,26 @@ def _pending(row: RunRecord) -> str:
 
 
 class WorkflowRunner(Generic[State]):
+    """Runs a declared workflow or an agent driver, and saves every step.
+
+    A run stops when it completes or fails, when a tool needs approval, or when the
+    outcome of an external effect is unknown. `resume` continues it, in this process or
+    in another.
+
+    Args:
+        tools: The available tools, keyed by their names.
+        store: Where to keep the checkpoints and the events.
+        definition: The workflow to run. Provide either this or `driver`.
+        driver: The agent that chooses the tools. Provide either this or `definition`.
+        policies: Action policy of each tool, by tool name. ActionPolicy gives the default.
+        codec: Converts the state to text and back. JSON by default.
+        max_steps: Number of steps after which a run stops as "limit_reached".
+
+    Raises:
+        ValueError: If the arguments are inconsistent, for example when the workflow uses
+            an unknown tool.
+    """
+
     def __init__(
         self,
         tools: Mapping[str, WorkflowTool[State]],
@@ -62,6 +84,15 @@ class WorkflowRunner(Generic[State]):
         self.max_steps = max_steps
 
     def start(self, state: State, *, run_id: str | None = None) -> RunResult[State]:
+        """Create a run and execute it until it stops.
+
+        Args:
+            state: The initial state. The codec must be able to encode it.
+            run_id: Identifier of the run. A random one by default.
+
+        Returns:
+            The state of the run when it stopped.
+        """
         row: RunRecord = {
             "run_id": run_id or uuid.uuid4().hex,
             "workflow_id": self.identity,
@@ -84,6 +115,24 @@ class WorkflowRunner(Generic[State]):
         resolution: str | None = None,
         completed_state: State | object = _UNSET,
     ) -> RunResult[State]:
+        """Continue a stopped run.
+
+        Args:
+            run_id: Identifier of the run.
+            approve: Answer to a pending approval. True runs the tool, False rejects it.
+            resolution: Answer to an uncertain effect: "completed" if it took place, "retry" to
+                run the tool again.
+            completed_state: The state after the effect. "completed" requires it.
+
+        Returns:
+            The state of the run when it stopped again. A run that waits for an answer is
+            returned unchanged if none is given.
+
+        Raises:
+            KeyError: If the run is unknown.
+            ValueError: If the run belongs to another workflow, or if the answer does not fit
+                its status.
+        """
         row = self.store.load(run_id)
         if row["workflow_id"] != self.identity:
             raise ValueError("run belongs to a different workflow")

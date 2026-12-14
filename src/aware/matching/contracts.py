@@ -1,3 +1,5 @@
+"""Types that the stages of a matching pipeline exchange, and their contracts."""
+
 from __future__ import annotations
 
 import hashlib
@@ -24,6 +26,20 @@ def _freeze_json(value: object) -> object:
 
 @dataclass(frozen=True)
 class RepresentationRequirement:
+    """A form of the data that a component needs, such as terms or vectors.
+
+    Requirements with equal fields share one identity, so the representation is built once.
+
+    Attributes:
+        name: Name of the representation.
+        transformation_policy: Name and version of the transformation that produces it.
+        model_identity: Name and version of the model that produces it, if any.
+        parameters: Settings of the transformation, limited to JSON values.
+
+    Raises:
+        ValueError: If the name or the policy is empty, or a parameter has no JSON form.
+    """
+
     name: str
     transformation_policy: str
     model_identity: str = ""
@@ -55,6 +71,7 @@ class RepresentationRequirement:
 
     @property
     def identity(self) -> str:
+        """SHA-256 of the fields. Contexts store each representation under it."""
         return self._identity
 
     def __hash__(self) -> int:
@@ -63,6 +80,14 @@ class RepresentationRequirement:
 
 @dataclass(frozen=True)
 class ComponentRequirements:
+    """The representations that a component reads, grouped by the time of their preparation.
+
+    Attributes:
+        catalogue: Built once from the catalogue.
+        batch_query: Built together for all the queries of a batch.
+        query: Built for one query at a time.
+    """
+
     catalogue: tuple[RepresentationRequirement, ...] = ()
     batch_query: tuple[RepresentationRequirement, ...] = ()
     query: tuple[RepresentationRequirement, ...] = ()
@@ -75,6 +100,7 @@ class ComponentRequirements:
 
     @classmethod
     def union(cls, requirements: Sequence[ComponentRequirements]) -> ComponentRequirements:
+        """Combine the requirements of several components, without duplicates."""
         return cls(
             catalogue=tuple(item for part in requirements for item in part.catalogue),
             batch_query=tuple(item for part in requirements for item in part.batch_query),
@@ -84,6 +110,19 @@ class ComponentRequirements:
 
 @dataclass(frozen=True)
 class PreparationProvenance:
+    """How a context was prepared.
+
+    Attributes:
+        lifecycle: "catalogue", "batch" or "query".
+        input_identity: Identity of the prepared input, if a builder reports one.
+        representation_identities: Identities of the representations, in build order.
+        cache_provenance: What each builder reports about its cache, by representation
+            identity.
+
+    Raises:
+        ValueError: If the lifecycle is unknown.
+    """
+
     lifecycle: str
     input_identity: str = ""
     representation_identities: tuple[str, ...] = ()
@@ -98,6 +137,15 @@ class PreparationProvenance:
 
 @dataclass(frozen=True)
 class PreparedCatalogueContext:
+    """A catalogue, with the representations that the components require.
+
+    Attributes:
+        source: The catalogue as the caller supplied it.
+        records: The records, by identifier.
+        representations: The prepared values, by requirement identity.
+        provenance: How the context was prepared.
+    """
+
     source: object
     records: Mapping[str, object]
     representations: Mapping[str, object] = field(default_factory=dict)
@@ -110,6 +158,11 @@ class PreparedCatalogueContext:
         object.__setattr__(self, "representations", _readonly(self.representations))
 
     def representation(self, requirement: RepresentationRequirement) -> object:
+        """Return the prepared value for a requirement.
+
+        Raises:
+            ValueError: If preparation did not build it.
+        """
         try:
             return self.representations[requirement.identity]
         except KeyError as exc:
@@ -120,6 +173,18 @@ class PreparedCatalogueContext:
 
 @dataclass(frozen=True)
 class PreparedQueryContext:
+    """A query, with the representations that the components require.
+
+    Attributes:
+        query_id: Identifier of the query.
+        source: The query, or the part of it that preparation exposes.
+        representations: The prepared values, by requirement identity.
+        provenance: How the context was prepared.
+
+    Raises:
+        ValueError: If the identifier is empty or is not a string.
+    """
+
     query_id: str
     source: object
     representations: Mapping[str, object] = field(default_factory=dict)
@@ -133,6 +198,11 @@ class PreparedQueryContext:
         object.__setattr__(self, "representations", _readonly(self.representations))
 
     def representation(self, requirement: RepresentationRequirement) -> object:
+        """Return the prepared value for a requirement.
+
+        Raises:
+            ValueError: If preparation did not build it.
+        """
         try:
             return self.representations[requirement.identity]
         except KeyError as exc:
@@ -141,6 +211,18 @@ class PreparedQueryContext:
 
 @dataclass(frozen=True)
 class Candidate:
+    """A catalogue record proposed for a query.
+
+    Attributes:
+        catalogue_id: Identifier of the record.
+        scores: Scores by name. Two stages may use different scales.
+        evidence: Items that support the proposal.
+        source_provenance: Where the candidate comes from.
+
+    Raises:
+        ValueError: If the identifier is empty, or a score is not a finite number.
+    """
+
     catalogue_id: str
     scores: Mapping[str, float] = field(default_factory=dict)
     evidence: tuple[object, ...] = ()
@@ -160,6 +242,17 @@ class Candidate:
 
 @dataclass(frozen=True)
 class CandidateBatch:
+    """The candidates for one query, best first.
+
+    Attributes:
+        candidates: The candidates. A record appears at most once.
+        source_provenance: Where the batch comes from.
+        snapshots: What each step inside the stage returned.
+
+    Raises:
+        ValueError: If a record or a snapshot path appears twice.
+    """
+
     candidates: tuple[Candidate, ...] = ()
     source_provenance: Mapping[str, object] = field(default_factory=dict)
     snapshots: tuple[StageSnapshot, ...] = ()
@@ -178,11 +271,22 @@ class CandidateBatch:
 
     @property
     def identities(self) -> tuple[str, ...]:
+        """Identifiers of the candidates, in order."""
         return tuple(candidate.catalogue_id for candidate in self.candidates)
 
 
 @dataclass(frozen=True)
 class ComponentSelection:
+    """A component to build, by its name in the registry.
+
+    Attributes:
+        name: Name of the component.
+        parameters: Settings passed to its factory.
+
+    Raises:
+        ValueError: If the name is empty.
+    """
+
     name: str
     parameters: Mapping[str, object] = field(default_factory=dict)
 
@@ -194,6 +298,15 @@ class ComponentSelection:
 
 @dataclass(frozen=True)
 class PipelineSpec:
+    """The components of a pipeline. A plain name selects a component without parameters.
+
+    Attributes:
+        preparation: Builds the representations.
+        retriever: Proposes candidates.
+        matcher: Accepts or rejects candidates. None skips the stage.
+        reranker: Reorders the accepted candidates. None skips the stage.
+    """
+
     preparation: ComponentSelection | str
     retriever: ComponentSelection | str
     matcher: ComponentSelection | str | None = None
@@ -207,6 +320,17 @@ class PipelineSpec:
 
 
 class StageOutcome(StrEnum):
+    """How a stage ended for one query.
+
+    Attributes:
+        COMPLETED: The stage returned candidates.
+        SKIPPED: The stage did not run.
+        EMPTY: There was no candidate.
+        REJECTED: The matcher refused every candidate.
+        ABSTAINED: The reranker declined to choose.
+        FAILED: The stage raised or reported an error.
+    """
+
     COMPLETED = "completed"
     SKIPPED = "skipped"
     EMPTY = "empty"
@@ -216,6 +340,16 @@ class StageOutcome(StrEnum):
 
 
 class PipelineOutcome(StrEnum):
+    """How a pipeline ended for one query.
+
+    Attributes:
+        COMPLETED: Every configured stage succeeded.
+        EMPTY_RETRIEVAL: The retriever found no candidate.
+        MATCH_REJECTED: The matcher refused every candidate.
+        RERANKER_ABSTAINED: The reranker declined to choose.
+        EXECUTION_FAILED: A stage failed.
+    """
+
     COMPLETED = "completed"
     EMPTY_RETRIEVAL = "empty_retrieval"
     MATCH_REJECTED = "match_rejected"
@@ -225,6 +359,18 @@ class PipelineOutcome(StrEnum):
 
 @dataclass(frozen=True)
 class StageSnapshot:
+    """The candidates that a stage returned, kept to explain a result.
+
+    Attributes:
+        path: Dotted path of the stage, such as `retrieval.fusion`.
+        outcome: How the stage ended.
+        candidate_ids: Identifiers of the candidates, in order. None if the stage was
+            skipped or failed.
+
+    Raises:
+        ValueError: If the path is malformed, or the identifiers contradict the outcome.
+    """
+
     path: str
     outcome: StageOutcome
     candidate_ids: tuple[str, ...] | None
@@ -259,6 +405,12 @@ class StageSnapshot:
 
 
 class StageTraceError(ValueError):
+    """An error in a stage, with the snapshots of the steps that led to it.
+
+    Attributes:
+        snapshots: What each step returned, up to the one that failed.
+    """
+
     def __init__(self, message: str, snapshots: Sequence[StageSnapshot]):
         super().__init__(message)
         self.snapshots = tuple(snapshots)
@@ -266,6 +418,20 @@ class StageTraceError(ValueError):
 
 @dataclass(frozen=True)
 class MatchResult:
+    """The decision of a matcher.
+
+    Attributes:
+        candidates: The accepted candidates, best first.
+        outcome: How the stage ended.
+        diagnostics: Details for the caller. Snapshots under `stage_snapshots` join those
+            of the pipeline.
+        elapsed_seconds: Duration of the stage, as measured by the pipeline.
+        error: Reason for a failure, or an empty string.
+
+    Raises:
+        ValueError: If the duration is negative, or a rejection comes with candidates.
+    """
+
     candidates: CandidateBatch
     outcome: StageOutcome = StageOutcome.COMPLETED
     diagnostics: Mapping[str, object] = field(default_factory=dict)
@@ -282,6 +448,20 @@ class MatchResult:
 
 @dataclass(frozen=True)
 class RerankResult:
+    """The decision of a reranker.
+
+    Attributes:
+        ordered_ids: Identifiers of the candidates, best first. The pipeline appends those
+            left out, in their previous order.
+        outcome: How the stage ended.
+        diagnostics: Details for the caller.
+        elapsed_seconds: Duration of the stage, as measured by the pipeline.
+        error: Reason for a failure, or an empty string.
+
+    Raises:
+        ValueError: If the duration is negative.
+    """
+
     ordered_ids: tuple[str, ...] = ()
     outcome: StageOutcome = StageOutcome.COMPLETED
     diagnostics: Mapping[str, object] = field(default_factory=dict)
@@ -297,6 +477,28 @@ class RerankResult:
 
 @dataclass(frozen=True, init=False)
 class PipelineResult:
+    """What a pipeline did for one query.
+
+    Attributes:
+        query_id: Identifier of the query.
+        retrieval: The candidates that the retriever proposed.
+        retrieval_outcome: How retrieval ended.
+        matching: The decision of the matcher.
+        reranking: The decision of the reranker.
+        candidates: The final candidates, best first. After a failure, those of the last
+            stage that succeeded.
+        outcome: How the pipeline ended.
+        diagnostics: Details that the stages reported.
+        timings: Duration of each stage in seconds, by stage name.
+        failure_stage: Name of the stage that failed, or an empty string.
+        error: Reason for the failure, or an empty string.
+        stage_snapshots: What each stage returned, with its dotted path.
+
+    Raises:
+        ValueError: If the query identifier is empty, a duration is invalid, or two
+            snapshots share a path.
+    """
+
     query_id: str
     retrieval: CandidateBatch
     retrieval_outcome: StageOutcome
@@ -411,6 +613,17 @@ class PipelineResult:
 
 @dataclass(frozen=True)
 class PipelineBatchResult:
+    """The results of a batch of queries.
+
+    Attributes:
+        results: One result per query, in the order of the queries.
+        preparation_timings: Duration in seconds of the preparation shared by the batch,
+            under "catalogue" and "batch".
+
+    Raises:
+        ValueError: If a duration is negative or not finite.
+    """
+
     results: tuple[PipelineResult, ...]
     preparation_timings: Mapping[str, float] = field(default_factory=dict)
 
@@ -423,38 +636,72 @@ class PipelineBatchResult:
 
 
 class Preparation(Protocol):
-    def query_id(self, query: object) -> str: ...
+    """Builds the representations that the other components require."""
 
-    def validate_requirements(self, requirements: ComponentRequirements) -> None: ...
+    def query_id(self, query: object) -> str:
+        """Return the identifier of a query."""
+        ...
+
+    def validate_requirements(self, requirements: ComponentRequirements) -> None:
+        """Check that the component can build every representation.
+
+        Raises:
+            ValueError: If it cannot.
+        """
+        ...
 
     def prepare_catalogue(
         self, catalogue: object, requirements: tuple[RepresentationRequirement, ...]
-    ) -> PreparedCatalogueContext: ...
+    ) -> PreparedCatalogueContext:
+        """Build the representations of the catalogue, once per batch."""
+        ...
 
     def prepare_batch(
         self,
         queries: Sequence[object],
         catalogue: PreparedCatalogueContext,
         requirements: tuple[RepresentationRequirement, ...],
-    ) -> Sequence[PreparedQueryContext]: ...
+    ) -> Sequence[PreparedQueryContext]:
+        """Build the representations that a whole batch shares.
+
+        Returns:
+            One context per query, in the order of the queries.
+        """
+        ...
 
     def prepare_query(
         self,
         query: PreparedQueryContext,
         catalogue: PreparedCatalogueContext,
         requirements: tuple[RepresentationRequirement, ...],
-    ) -> PreparedQueryContext: ...
+    ) -> PreparedQueryContext:
+        """Add the representations that are built for one query at a time."""
+        ...
 
 
 class Retriever(Protocol):
+    """Proposes candidates for a query.
+
+    Attributes:
+        requirements: The representations that the component reads.
+    """
+
     requirements: ComponentRequirements
 
     def retrieve(
         self, query: PreparedQueryContext, catalogue: PreparedCatalogueContext
-    ) -> CandidateBatch: ...
+    ) -> CandidateBatch:
+        """Return the candidates, best first."""
+        ...
 
 
 class Matcher(Protocol):
+    """Accepts or rejects the candidates of a query. It cannot add any.
+
+    Attributes:
+        requirements: The representations that the component reads.
+    """
+
     requirements: ComponentRequirements
 
     def match(
@@ -462,10 +709,18 @@ class Matcher(Protocol):
         query: PreparedQueryContext,
         catalogue: PreparedCatalogueContext,
         candidates: CandidateBatch,
-    ) -> MatchResult: ...
+    ) -> MatchResult:
+        """Return the decision, with the accepted candidates."""
+        ...
 
 
 class Reranker(Protocol):
+    """Reorders the candidates of a query. It cannot add any.
+
+    Attributes:
+        requirements: The representations that the component reads.
+    """
+
     requirements: ComponentRequirements
 
     def rerank(
@@ -473,4 +728,6 @@ class Reranker(Protocol):
         query: PreparedQueryContext,
         catalogue: PreparedCatalogueContext,
         candidates: CandidateBatch,
-    ) -> RerankResult: ...
+    ) -> RerankResult:
+        """Return the decision, with the new order of the candidates."""
+        ...

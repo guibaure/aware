@@ -18,7 +18,16 @@ def _digest(text: str) -> bytes:
 
 
 class SQLiteCatalogue:
-    """One local file per trust boundary. Text and metadata are stored in plaintext."""
+    """Documents and their cached vectors, in a SQLite file.
+
+    Use one file per trust boundary: text and metadata are stored in plaintext.
+
+    Args:
+        path: The database file. It is created if needed, with its parent folders.
+
+    Raises:
+        ValueError: If the path is empty or names an in-memory database.
+    """
 
     def __init__(self, path: str | Path):
         if str(path) in ("", ":memory:"):
@@ -42,7 +51,16 @@ class SQLiteCatalogue:
         *,
         metadata: Mapping[str, Mapping[str, object]] | None = None,
     ) -> None:
-        """Insert or replace supplied records atomically. Omitted metadata becomes {}."""
+        """Insert or replace supplied records atomically. Omitted metadata becomes {}.
+
+        Args:
+            documents: The texts, by document identifier.
+            metadata: JSON values that describe the documents, by document identifier.
+
+        Raises:
+            ValueError: If an identifier or a text is empty, or if metadata refers to a document
+                that is not supplied.
+        """
         metadata = metadata or {}
         if metadata.keys() - documents.keys():
             raise ValueError("Metadata must refer to a supplied document")
@@ -60,10 +78,16 @@ class SQLiteCatalogue:
             db.executemany("INSERT OR REPLACE INTO aware_documents VALUES (?,?,?)", rows)
 
     def documents(self) -> dict[str, str]:
+        """Return the text of every document, by identifier."""
         with closing(sqlite3.connect(self.path)) as db:
             return dict(db.execute("SELECT id,body FROM aware_documents ORDER BY id"))
 
     def metadata(self, key: str) -> dict[str, Any]:
+        """Return the metadata of a document.
+
+        Raises:
+            KeyError: If the document is unknown.
+        """
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute("SELECT metadata FROM aware_documents WHERE id=?", (key,)).fetchone()
         if row is None:
@@ -72,6 +96,18 @@ class SQLiteCatalogue:
         return result
 
     def vectors(self, space: str, texts: Sequence[str]) -> dict[str, list[float]]:
+        """Return the cached vectors of some texts, without those that are not cached.
+
+        Args:
+            space: Identity of the embedding space, such as the provider, model and revision.
+            texts: The exact texts.
+
+        Returns:
+            The vectors, by text.
+
+        Raises:
+            ValueError: If a cached vector does not have unit length.
+        """
         result = {}
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN")
@@ -89,6 +125,15 @@ class SQLiteCatalogue:
         return result
 
     def save_vectors(self, space: str, vectors: Mapping[str, Sequence[float]]) -> None:
+        """Cache the vectors of some texts.
+
+        Args:
+            space: Identity of the embedding space, such as the provider, model and revision.
+            vectors: The vectors, by exact text.
+
+        Raises:
+            ValueError: If a vector does not have unit length.
+        """
         rows = []
         for text, vector in vectors.items():
             if not math.isclose(math.hypot(*vector), 1.0):

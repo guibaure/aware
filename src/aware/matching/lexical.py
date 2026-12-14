@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from typing import Literal, cast
 
-from .contracts import (
+from aware.matching.contracts import (
     Candidate,
     CandidateBatch,
     ComponentRequirements,
@@ -16,8 +16,8 @@ from .contracts import (
     PreparedQueryContext,
     RepresentationRequirement,
 )
-from .engine import ComponentRegistry, Pipeline
-from .preparation import BuilderPreparation, RepresentationBuilder
+from aware.matching.engine import ComponentRegistry, Pipeline
+from aware.matching.preparation import BuilderPreparation, RepresentationBuilder
 
 Method = Literal["overlap", "idf_cosine"]
 Terms = frozenset[str]
@@ -32,6 +32,26 @@ def lexical_pipeline(
     method: Method,
     top_k: int,
 ) -> Pipeline:
+    """Build a pipeline that ranks texts by the terms they share with a query.
+
+    The catalogue maps identifiers to texts. A term counts once per text, however often it
+    occurs. Texts that share no term score zero and come last.
+
+    Args:
+        tokenize: Splits a text into terms.
+        tokenizer_id: Name and version of the tokeniser.
+        query_id: Returns the identifier of a query.
+        query_text: Returns the text of a query.
+        method: "overlap" counts the shared terms. "idf_cosine" gives rare terms more weight
+            and corrects for the number of terms in each text.
+        top_k: Number of candidates to return.
+
+    Returns:
+        The pipeline. Its candidates carry a `similarity` score.
+
+    Raises:
+        ValueError: If the method is unknown, or `top_k` is not a positive integer.
+    """
     if type(top_k) is not int or top_k <= 0 or method not in ("overlap", "idf_cosine"):
         raise ValueError("Invalid method or top_k")
     req = RepresentationRequirement("terms", tokenizer_id, parameters={"method": method})
