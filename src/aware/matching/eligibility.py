@@ -2,8 +2,8 @@
 
 from collections.abc import Collection, Mapping, Sequence
 
-from .contracts import PipelineResult
-from .engine import Pipeline
+from aware.matching.contracts import PipelineResult
+from aware.matching.engine import Pipeline
 
 
 def run_excluding(

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import cast
 
-from .contracts import (
+from aware.matching.contracts import (
     Candidate,
     CandidateBatch,
     ComponentRequirements,
@@ -19,9 +19,9 @@ from .contracts import (
     StageSnapshot,
     StageTraceError,
 )
-from .eligibility import run_excluding
-from .engine import ComponentRegistry, Pipeline
-from .preparation import BuilderPreparation
+from aware.matching.eligibility import run_excluding
+from aware.matching.engine import ComponentRegistry, Pipeline
+from aware.matching.preparation import BuilderPreparation
 
 
 @dataclass(frozen=True)

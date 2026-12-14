@@ -48,7 +48,7 @@ def build_server(model_dir: Path, port: int) -> HTTPServer:
                 for index, text in enumerate(texts):
                     ids = tokenizer.encode(text).ids
                     if len(ids) > MAX_TOKENS:
-                        ids = ids[: MAX_TOKENS - 1] + [ids[-1]]
+                        ids = [*ids[: MAX_TOKENS - 1], ids[-1]]
                     values = np.asarray([ids], dtype=np.int64)
                     output = session.run(
                         None,

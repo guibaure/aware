@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from typing import Literal, cast
 
-from .contracts import (
+from aware.matching.contracts import (
     Candidate,
     CandidateBatch,
     ComponentRequirements,
@@ -16,8 +16,8 @@ from .contracts import (
     PreparedQueryContext,
     RepresentationRequirement,
 )
-from .engine import ComponentRegistry, Pipeline
-from .preparation import BuilderPreparation, RepresentationBuilder
+from aware.matching.engine import ComponentRegistry, Pipeline
+from aware.matching.preparation import BuilderPreparation, RepresentationBuilder
 
 Method = Literal["overlap", "idf_cosine"]
 Terms = frozenset[str]
