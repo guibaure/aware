@@ -148,17 +148,17 @@ def test_benchmark_memory_store_resumes_and_resolves_without_sqlite():
 
 def test_sqlite_checkpoint_and_event_are_one_transaction(tmp_path):
     store = SQLiteRunStore(tmp_path / "runs.sqlite3")
-    row = dict(
-        run_id="run",
-        workflow_id="workflow",
-        status="ready",
-        state="0",
-        step_count=0,
-        next_step="first",
-        pending_tool=None,
-        approved=0,
-        error="",
-    )
+    row = {
+        "run_id": "run",
+        "workflow_id": "workflow",
+        "status": "ready",
+        "state": "0",
+        "step_count": 0,
+        "next_step": "first",
+        "pending_tool": None,
+        "approved": 0,
+        "error": "",
+    }
     store.create(row)
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(

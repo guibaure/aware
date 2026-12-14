@@ -91,7 +91,7 @@ def binary_metrics(
         raise ValueError("evaluation cases and results require unique identities")
     if set(references) != {row.case_id for row in results}:
         raise ValueError("evaluation results must cover the complete case set")
-    counts = {status: 0 for status in ("completed", "abstained", "rejected", "empty", "failed")}
+    counts = dict.fromkeys(("completed", "abstained", "rejected", "empty", "failed"), 0)
     labelled = tp = fp = fn = tn = probability_count = 0
     brier_sum = 0.0
     for result in results:
