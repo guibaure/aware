@@ -17,6 +17,7 @@ from aware.matching import MatchingWorkflow, Pipeline, PipelineOutcome, Pipeline
 from aware.matching.lexical import Method, lexical_pipeline
 
 Row = dict[str, Any]
+DATA = Path(__file__).resolve().parent / "data"
 METHODS: tuple[Method, ...] = ("overlap", "idf_cosine")
 
 
@@ -211,7 +212,7 @@ def evaluate(root: Path, weighted: bool) -> Row:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, default=Path("examples/math-results-pilot/data"))
+    parser.add_argument("--data", type=Path, default=DATA)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output", type=Path)
     mode.add_argument("--problem")
