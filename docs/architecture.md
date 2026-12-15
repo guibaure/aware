@@ -16,7 +16,16 @@ failures.
 | `aware.storage` | Codec and store protocols, plus the SQLite implementations. |
 | `aware.evaluation` | Cases, results, metrics and paired comparisons. |
 | `aware.benchmark` | `BenchmarkRunner`, baseline comparison, pre-deployment validation. |
-| `aware.matching` | Candidate matching: pipelines, ordered workflows, scoring, fusion, lexical retrieval, SQLite catalogue/vector cache and an optional HTTP model adapter. |
+| `aware.matching` | Exports the main names of the next five modules. Import the other four directly. |
+| `aware.matching.contracts` | Values that the stages exchange, and the protocols of the components. |
+| `aware.matching.engine` | `Pipeline` and `ComponentRegistry`. |
+| `aware.matching.preparation` | `BuilderPreparation`: builds the representations that components require. |
+| `aware.matching.retrieval` | `RefinedRetriever` and `FusionRetriever`. |
+| `aware.matching.workflow` | `MatchingWorkflow` and its stages: scoring, fusion and reranking. |
+| `aware.matching.eligibility` | `run_excluding`: hides records from a query before preparation. |
+| `aware.matching.lexical` | `lexical_pipeline`: term overlap and IDF cosine. |
+| `aware.matching.catalogue` | `SQLiteCatalogue`: records and cached vectors. |
+| `aware.matching.model_api` | Optional client for embedding and chat endpoints, and the hybrid search built on it. |
 
 ## Workflows
 
