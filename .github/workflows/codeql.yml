@@ -13,6 +13,8 @@ permissions:
 
 jobs:
   analyze:
+    # A private repository needs a paid plan for code scanning, and the job fails without it.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
