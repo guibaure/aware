@@ -23,6 +23,8 @@ dependencies = []
 
 [project.urls]
 Repository = "https://github.com/guibaure/aware"
+Documentation = "https://github.com/guibaure/aware/tree/main/docs"
+Changelog = "https://github.com/guibaure/aware/blob/main/CHANGELOG.md"
 Issues = "https://github.com/guibaure/aware/issues"
 
 [dependency-groups]

@@ -31,3 +31,17 @@ All notable changes are recorded here. The format follows
   embedding experiment and replayable cache.
 - Testing, benchmarking and evaluation guide covering reference semantics, campaign
   recovery and baseline comparison.
+- Docstrings for the whole public API.
+
+### Changed
+
+- Python 3.11 is the oldest supported version. Python 3.10 reached its end of life in
+  October 2026.
+- `str()` and `format()` of a public enum member return its value, such as `approval`.
+- The model adapter is imported from `aware.matching.model_api`.
+- The examples run from a clone of the repository, with `python -m examples.<name>`. The
+  package no longer includes them.
+
+### Fixed
+
+- The SQLite stores and `SQLiteCatalogue` close every connection after use.
