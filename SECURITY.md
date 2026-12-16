@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-AWARE is in alpha. Until a first release, only the latest commit of the `dev` branch, where
-development happens, receives security fixes.
+AWARE is in alpha. Until a first release, only the latest commit of `main` is supported. Fixes
+reach it through `dev`.
 
 ## Report a vulnerability
 
@@ -13,6 +13,9 @@ Do not open a public issue. Report it privately:
 2. Choose **Report a vulnerability**, or open
    <https://github.com/guibaure/aware/security/advisories/new>.
 3. Describe the problem, the affected version or commit, and steps to reproduce it.
+
+GitHub offers this form for public repositories only. If you cannot open it, write to
+<guibaure@pm.me>.
 
 The maintainer will acknowledge the report, work with you on a fix, and agree on a
 disclosure date with you.
