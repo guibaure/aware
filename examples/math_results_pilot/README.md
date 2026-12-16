@@ -17,18 +17,18 @@ The example exercises AWARE's retrieval, hybrid ranking, persistent embedding ca
 
 From the repository root, with Python 3.11+ and uv:
 
-~~~console
+```console
 uv sync --locked
 uv run python -m examples.math_results_pilot.pilot --problem math-001 --top-k 5
-~~~
+```
 
 The first result is `Cubic.eq_sum_three_roots`. Search uses only the problem and result files. It does not load annotations or call a model.
 
 To reproduce the two lexical baselines and export every top-50 ranking:
 
-~~~console
+```console
 uv run python -m examples.math_results_pilot.pilot --output /tmp/math-pilot-rankings.json
-~~~
+```
 
 The baseline recalls are:
 
@@ -61,10 +61,10 @@ See `results/performance.json` for metrics, model and tokenizer hashes, cache me
 
 The cached vectors are keyed by provider URL, model ID, revision, vector format and exact text. The committed cache uses `http://127.0.0.1:18765/v1` and revision `b941bf19-mean256-v1`.
 
-~~~console
+```console
 uv run python -m examples.math_results_pilot.run_benchmark \
   --offline --output /tmp/math-pilot-replay.json
-~~~
+```
 
 Offline mode fails on any cache miss. The replay should report zero embedding API calls. Compare the output's `ranked_id_sha256` values with the recorded values in `results/performance.json`.
 
@@ -72,7 +72,7 @@ Offline mode fails on any cache miss. The replay should report zero embedding AP
 
 The model weights are not committed. The local service requires Python 3.12+, because of the pinned NumPy release, and these optional packages:
 
-~~~console
+```console
 python -m venv .venv-math-embeddings
 .venv-math-embeddings/bin/pip install \
   -r examples/math_results_pilot/requirements-local-model.txt
@@ -84,39 +84,39 @@ curl -L \
   https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/onnx/model_quint8_avx2.onnx \
   -o ~/.cache/aware/all-MiniLM-L6-v2/model_quint8_avx2.onnx
 sha256sum ~/.cache/aware/all-MiniLM-L6-v2/*
-~~~
+```
 
 Check the hashes against `results/performance.json`. Start the local service in one terminal:
 
-~~~console
+```console
 .venv-math-embeddings/bin/python \
   examples/math_results_pilot/local_embedding_server.py \
   --model-dir ~/.cache/aware/all-MiniLM-L6-v2
-~~~
+```
 
 In another terminal, generate a cold cache:
 
-~~~console
+```console
 uv run python -m examples.math_results_pilot.run_benchmark \
   --database /tmp/math-pilot-cold.sqlite3 \
   --output /tmp/math-pilot-cold.json
-~~~
+```
 
 Then stop the server and verify that the same database works offline:
 
-~~~console
+```console
 uv run python -m examples.math_results_pilot.run_benchmark \
   --database /tmp/math-pilot-cold.sqlite3 --offline \
   --output /tmp/math-pilot-warm.json
-~~~
+```
 
 The local model truncates inputs to 256 tokens. In the recorded run, 350 of 836 unique texts exceeded that limit. The benchmark records a 384-dimensional output and model-file hashes. It does not validate whether a retrieved declaration is mathematically sufficient or whether its proof is correct.
 
 ## Test the example
 
-~~~console
+```console
 uv run pytest -q tests/examples/test_math_results_pilot.py
-~~~
+```
 
 The wider testing and benchmark framework is documented in [Testing, benchmarking and evaluation](../../docs/testing-and-evaluation.md). The root README describes AWARE's workflow, recovery and evaluation APIs.
 

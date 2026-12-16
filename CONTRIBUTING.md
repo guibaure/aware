@@ -14,7 +14,18 @@ uv run pre-commit install
 git config blame.ignoreRevsFile .git-blame-ignore-revs
 ```
 
-The last command hides the one-off formatting commit from `git blame`.
+The last command hides the one-off formatting commit from `git blame`. The tests do not need
+[Git LFS](https://git-lfs.com/). Install it only to replay the embedding cache of the Math
+Results Pilot.
+
+## Find your way
+
+| Path | Contents |
+| --- | --- |
+| `src/aware/` | The library. [docs/architecture.md](docs/architecture.md) describes each module. |
+| `tests/` | The tests: `unit/`, `integration/` and `examples/`. |
+| `examples/` | Runnable examples and the pilot's dataset. The package does not include them. |
+| `docs/` | The guides. |
 
 ## Check your change
 
@@ -28,6 +39,9 @@ uv run pytest --cov
 ```
 
 - **Style.** Ruff checks and formats the code with a line length of 100.
+- **Docstrings.** Every public name in `src/` needs one, in the
+  [Google convention](https://google.github.io/styleguide/pyguide.html#38-comments-and-docstrings).
+  Describe the constructor arguments in the docstring of the class.
 - **Types.** `mypy --strict` must pass. Prefer a precise type over a cast; use a cast only
   for a value that an earlier check already guarantees.
 - **Tests.** Coverage must stay at or above 85 %. `tests/unit/` checks the logic of one
@@ -42,6 +56,9 @@ uv run pytest --cov
    `fix/<topic>` or `chore/<topic>`.
 2. Open the pull request against `dev`, the integration branch.
 3. Keep one subject per pull request, and explain why the change is needed.
+
+`main` is the default branch and receives changes only from `dev`. Both keep merge commits, so
+that the history shows which commits belong together.
 
 ## Commits
 

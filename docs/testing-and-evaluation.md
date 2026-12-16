@@ -4,17 +4,7 @@ AWARE provides three connected ways to check a workflow. Tests check implementat
 
 ## Test the project
 
-Run the same checks as CI from the repository root:
-
-~~~console
-uv sync --locked
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy
-uv run pytest --cov
-~~~
-
-CI runs the test suite on Python 3.11 through 3.15. Coverage must meet the 85% threshold in `pyproject.toml`. Unit tests check the logic of one module. Integration tests exercise the SQLite stores, databases written by earlier versions and the HTTP adapter. Every example has its own tests.
+The [contributing guide](../CONTRIBUTING.md#check-your-change) lists the checks that CI runs, what each test folder covers and the coverage threshold. CI runs the tests on Python 3.11 through 3.15.
 
 ## Evaluate outputs
 
