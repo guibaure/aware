@@ -79,6 +79,10 @@ stateDiagram-v2
 
 `completed`, `rejected`, `forbidden`, `failed` and `limit_reached` are final.
 
+An approval can carry a new state: `resume(run_id, approve=True, edited_state=...)`. The
+reviewer can then correct a draft, or supply an answer that the workflow waits for. The
+policy applies again to the edited state.
+
 ### Recovery
 
 `RunStore.save(row, event=...)` must commit the checkpoint and its event in one

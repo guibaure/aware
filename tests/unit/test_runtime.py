@@ -160,3 +160,39 @@ def test_policy_that_fails_never_runs_the_tool(tmp_path, rule):
     result = _payment_runner(tmp_path, tool, rule).start({"amount": 1})
     assert result.status == "failed"
     assert result.error.startswith("policy pay: ")
+
+
+def test_reviewer_can_edit_the_state_when_approving(tmp_path):
+    calls = []
+    tool = WorkflowTool(
+        "pay", lambda state, key: calls.append(state["amount"]) or state, external_effect=True
+    )
+    pending = _payment_runner(tmp_path, tool, _limit).start({"amount": 500})
+    restarted = _payment_runner(tmp_path, tool, _limit)
+    result = restarted.resume(pending.run_id, approve=True, edited_state={"amount": 300})
+    assert (result.status, result.state) == ("completed", {"amount": 300})
+    assert calls == [300]
+    assert [event["outcome"] for event in result.trace] == [
+        "approval_requested",
+        "approved_with_edits",
+        "effect_started",
+        "completed",
+    ]
+
+
+def test_policy_applies_to_the_edited_state(tmp_path):
+    tool = WorkflowTool("pay", lambda state, key: pytest.fail("the tool ran"), external_effect=True)
+    runner = _payment_runner(tmp_path, tool, _limit)
+    pending = runner.start({"amount": 500})
+    result = runner.resume(pending.run_id, approve=True, edited_state={"amount": 5000})
+    assert (result.status, result.state) == ("forbidden", {"amount": 5000})
+
+
+@pytest.mark.parametrize("answer", [{}, {"approve": False}])
+def test_edited_state_requires_an_approval(tmp_path, answer):
+    tool = WorkflowTool("pay", lambda state, key: pytest.fail("the tool ran"), external_effect=True)
+    runner = _payment_runner(tmp_path, tool, _limit)
+    pending = runner.start({"amount": 500})
+    with pytest.raises(ValueError, match="edited state"):
+        runner.resume(pending.run_id, edited_state={"amount": 1}, **answer)
+    assert runner.resume(pending.run_id) == pending
