@@ -75,9 +75,13 @@ stateDiagram-v2
     awaiting_approval --> ready: resume(approve=True)
     awaiting_approval --> rejected: resume(approve=False)
     uncertain --> ready: resume(resolution="retry" or "completed")
+    failed --> ready: resume(resolution="retry")
+    limit_reached --> ready: resume(resolution="retry")
 ```
 
-`completed`, `rejected`, `forbidden`, `failed` and `limit_reached` are final.
+`completed`, `rejected` and `forbidden` are final. A retry starts from the last checkpoint, so
+it does not repeat the completed steps. Fix the cause first: a tool or a service that failed,
+or a `max_steps` that was too low.
 
 An approval can carry a new state: `resume(run_id, approve=True, edited_state=...)`. The
 reviewer can then correct a draft, or supply an answer that the workflow waits for. The

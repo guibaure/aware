@@ -196,3 +196,94 @@ def test_edited_state_requires_an_approval(tmp_path, answer):
     with pytest.raises(ValueError, match="edited state"):
         runner.resume(pending.run_id, edited_state={"amount": 1}, **answer)
     assert runner.resume(pending.run_id) == pending
+
+
+def test_failed_step_can_be_retried_without_repeating_the_completed_ones(tmp_path):
+    calls = []
+
+    def increment(state, key):
+        calls.append(key)
+        if len(calls) == 2:
+            raise TimeoutError("service unavailable")
+        return state + 1
+
+    def runner():
+        return WorkflowRunner(
+            {"increment": WorkflowTool("increment", increment)},
+            SQLiteRunStore(tmp_path / "runs.sqlite3"),
+            definition=_definition(),
+        )
+
+    failed = runner().start(0)
+    assert (failed.status, failed.state, failed.step_count) == ("failed", 1, 1)
+    assert runner().resume(failed.run_id) == failed
+    result = runner().resume(failed.run_id, resolution="retry")
+    assert (result.status, result.state, result.step_count, result.error) == ("completed", 2, 2, "")
+    assert len(calls) == 3 and calls[1] == calls[2]
+    assert [event["outcome"] for event in result.trace] == [
+        "completed",
+        "failed",
+        "retry_authorized",
+        "completed",
+    ]
+
+
+def test_failed_driver_and_exhausted_budget_can_be_retried(tmp_path):
+    class Driver:
+        identity = "counter"
+        available = False
+
+        def choose(self, state, tools):
+            if not self.available:
+                raise ConnectionError("model unavailable")
+            return "increment" if state < 3 else None
+
+    driver = Driver()
+    tool = WorkflowTool("increment", lambda state, key: state + 1)
+
+    def runner(max_steps):
+        store = SQLiteRunStore(tmp_path / "runs.sqlite3")
+        return WorkflowRunner({"increment": tool}, store, driver=driver, max_steps=max_steps)
+
+    failed = runner(2).start(0)
+    assert (failed.status, failed.state) == ("failed", 0)
+    driver.available = True
+    limited = runner(2).resume(failed.run_id, resolution="retry")
+    assert (limited.status, limited.state) == ("limit_reached", 2)
+    result = runner(3).resume(failed.run_id, resolution="retry")
+    assert (result.status, result.state, result.step_count) == ("completed", 3, 3)
+
+
+@pytest.mark.parametrize(
+    "answer", [{"approve": True}, {"resolution": "completed", "completed_state": 1}]
+)
+def test_failed_run_accepts_only_a_retry(tmp_path, answer):
+    def fail(state, key):
+        raise ValueError("broken")
+
+    runner = WorkflowRunner(
+        {"increment": WorkflowTool("increment", fail)},
+        SQLiteRunStore(tmp_path / "runs.sqlite3"),
+        definition=_definition(),
+    )
+    failed = runner.start(0)
+    with pytest.raises(ValueError):
+        runner.resume(failed.run_id, **answer)
+    assert runner.resume(failed.run_id) == failed
+
+
+@pytest.mark.parametrize("resolution", ["retry", "completed"])
+def test_final_runs_cannot_be_retried(tmp_path, resolution):
+    tool = WorkflowTool("pay", lambda state, key: state)
+    completed = _payment_runner(tmp_path, tool, ActionPolicy.AUTOMATIC).start(0)
+    forbidden = _payment_runner(tmp_path, tool, ActionPolicy.FORBIDDEN).start(0)
+    runner = _payment_runner(tmp_path, tool, ActionPolicy.APPROVAL)
+    rejected = runner.resume(runner.start(0).run_id, approve=False)
+    assert [r.status for r in (completed, forbidden, rejected)] == [
+        "completed",
+        "forbidden",
+        "rejected",
+    ]
+    for result in (completed, forbidden, rejected):
+        with pytest.raises(ValueError, match="not waiting"):
+            runner.resume(result.run_id, resolution=resolution)

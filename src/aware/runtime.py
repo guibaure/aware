@@ -125,8 +125,8 @@ class WorkflowRunner(Generic[State]):
         Args:
             run_id: Identifier of the run.
             approve: Answer to a pending approval. True runs the tool, False rejects it.
-            resolution: Answer to an uncertain effect: "completed" if it took place, "retry" to
-                run the tool again.
+            resolution: "retry" runs the last step again, after an uncertain effect, a failure
+                or a used step budget. "completed" states that an uncertain effect took place.
             completed_state: The state after the effect. "completed" requires it.
             edited_state: State to continue with, when the reviewer changes it or supplies a
                 missing input. It requires an approval.
@@ -173,6 +173,14 @@ class WorkflowRunner(Generic[State]):
                 raise ValueError("resolution must be retry or completed")
             _set(row, status="ready", error="")
             self.store.save(row, event=(_pending(row), "retry_authorized"))
+        elif row["status"] in {"failed", "limit_reached"} and approve is None:
+            if resolution is None:
+                return self._result(row)
+            if resolution != "retry":
+                raise ValueError("a run that failed or used its steps can only be retried")
+            _set(row, status="ready", error="")
+            step = row["pending_tool"] or row["next_step"] or "driver"
+            self.store.save(row, event=(step, "retry_authorized"))
         elif approve is not None or resolution is not None:
             raise ValueError("run is not waiting for approval or resolution")
         if row["status"] != "ready":
