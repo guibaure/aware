@@ -142,6 +142,32 @@ the order while the scores retain their fusion values. An empty catalogue
 causes no requests. The timeout applies to socket operations. Calls can incur
 charges and have no automatic retries.
 
+### Search records that are not texts
+
+Queries and records can be objects of any type. Supply functions that return their
+text. Rules in `eligible` can read every other field.
+
+```python
+guides = {
+    "a": {"title": "Bicycle repair", "language": "en"},
+    "b": {"title": "Réparer un vélo", "language": "fr"},
+}
+flow = model_workflow(
+    client,
+    embedding_model=os.environ["EMBEDDING_MODEL"],
+    query_id=lambda request: request["id"],
+    query_text=lambda request: request["text"],
+    record_text=lambda guide: guide["title"],
+    eligible=lambda request, key, guide: guide["language"] == request["language"],
+)
+result = flow.run(guides, {"id": "request-1", "text": "repair bike", "language": "en"})
+```
+
+The provider receives only what `query_text` and `record_text` return. The lexical
+pipeline, `semantic_stage` and `client.reranker` accept the same two functions.
+
+### Search the Lean example
+
 To search the Lean example, import `load_pilot, pipeline` from
 `examples.math_results_pilot.pilot`, pass `initial=pipeline(True)` to
 `model_workflow` and supply the following inputs. The initial pipeline uses
@@ -167,7 +193,7 @@ result = flow.run(
 
 For another provider, use `semantic_stage(embed, top_k=5)` with a callable
 returning one vector per input text in order, or use `client.reranker(model)`
-independently in any text workflow. The HTTP example requires text records.
+independently in any workflow.
 
 ## Persisting records and document embeddings
 
