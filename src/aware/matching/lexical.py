@@ -31,20 +31,22 @@ def lexical_pipeline(
     query_text: Callable[[object], str],
     method: Method,
     top_k: int,
+    record_text: Callable[[object], str] | None = None,
 ) -> Pipeline:
     """Build a pipeline that ranks texts by the terms they share with a query.
 
-    The catalogue maps identifiers to texts. A term counts once per text, however often it
-    occurs. Texts that share no term score zero and come last.
+    A term counts once per text, however often it occurs. Texts that share no term score
+    zero and come last.
 
     Args:
         tokenize: Splits a text into terms.
-        tokenizer_id: Name and version of the tokeniser.
+        tokenizer_id: Name and version of the tokeniser and of `record_text`.
         query_id: Returns the identifier of a query.
         query_text: Returns the text of a query.
         method: "overlap" counts the shared terms. "idf_cosine" gives rare terms more weight
             and corrects for the number of terms in each text.
         top_k: Number of candidates to return.
+        record_text: Returns the text of a record. By default, the records are texts.
 
     Returns:
         The pipeline. Its candidates carry a `similarity` score.
@@ -56,9 +58,12 @@ def lexical_pipeline(
         raise ValueError("Invalid method or top_k")
     req = RepresentationRequirement("terms", tokenizer_id, parameters={"method": method})
 
+    def record_terms(record: object) -> Terms:
+        return frozenset(tokenize(record_text(record) if record_text else cast(str, record)))
+
     class Index:
         def __init__(self, records: Mapping[str, object]):
-            self.docs = {k: frozenset(tokenize(cast(str, v))) for k, v in records.items()}
+            self.docs = {k: record_terms(v) for k, v in records.items()}
             self.weights: dict[str, float] = {}
             self.masses: dict[str, float] = {}
             if method == "idf_cosine":

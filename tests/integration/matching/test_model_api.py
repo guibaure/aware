@@ -5,6 +5,7 @@ from threading import Thread
 import pytest
 
 from aware.matching import MatchingWorkflow, PipelineOutcome
+from aware.matching.lexical import lexical_pipeline
 from aware.matching.model_api import ModelAPI, model_workflow, semantic_stage
 
 
@@ -162,3 +163,68 @@ def test_cache_first_by_default(endpoint):
     assert calls[-1][2]["input"] == ["bike", "cycle"]
     run(cache=False)
     assert len(calls) == 4
+
+
+GUIDES = {
+    "a": {"title": "bike", "language": "en", "owner": "private"},
+    "b": {"title": "cycle", "language": "en", "owner": "private"},
+    "c": {"title": "bike", "language": "fr", "owner": "private"},
+}
+
+
+def test_hybrid_search_over_records_that_are_not_texts(endpoint):
+    client, calls = endpoint
+    flow = model_workflow(
+        client,
+        embedding_model="embed",
+        ranking_model="rank",
+        query_id=lambda q: q["id"],
+        query_text=lambda q: q["text"],
+        record_text=lambda guide: guide["title"],
+        eligible=lambda q, key, guide: guide["language"] == q["language"],
+    )
+    result = flow.run(GUIDES, {"id": "q1", "text": "bike", "language": "en"})
+    assert result.query_id == "q1"
+    assert result.outcome == PipelineOutcome.COMPLETED
+    assert sorted(result.candidates.identities) == ["a", "b"]
+    assert calls[0][2]["input"] == ["bike", "cycle"]
+    prompt = json.loads(calls[1][2]["messages"][1]["content"])
+    assert prompt["query"] == "bike" and sorted(prompt["documents"]) == ["bike", "cycle"]
+    assert "private" not in str(calls)
+
+
+def test_model_stages_project_queries_and_records(endpoint):
+    client, calls = endpoint
+    texts = {
+        "query_text": lambda q: q["text"],
+        "record_text": lambda guide: guide["title"],
+    }
+    flow = MatchingWorkflow(
+        query_id=lambda q: q["id"],
+        stages={
+            "semantic": semantic_stage(
+                lambda chunk: client.embed("embed", chunk), top_k=2, **texts
+            ),
+            "model": client.reranker("rank", **texts),
+        },
+    )
+    result = flow.run({key: GUIDES[key] for key in "ab"}, {"id": "q", "text": "bike"})
+    assert result.candidates.identities == ("b", "a")
+    assert calls[0][2]["input"] == ["bike", "cycle"]
+    prompt = json.loads(calls[1][2]["messages"][1]["content"])
+    assert prompt == {"query": "bike", "documents": ["bike", "cycle"]}
+
+
+@pytest.mark.parametrize("name", ["query_id", "query_text"])
+def test_initial_pipeline_already_reads_the_query(endpoint, name):
+    client, _ = endpoint
+    initial = lexical_pipeline(
+        tokenize=str.split,
+        tokenizer_id="words",
+        query_id=str,
+        query_text=str,
+        method="overlap",
+        top_k=1,
+    )
+    with pytest.raises(ValueError, match="initial pipeline"):
+        model_workflow(client, embedding_model="embed", initial=initial, **{name: str})

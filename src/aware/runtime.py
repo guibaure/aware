@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Generic, cast
 
 from aware.composition import CompiledBranch, compile_workflow
@@ -43,7 +43,8 @@ class WorkflowRunner(Generic[State]):
         store: Where to keep the checkpoints and the events.
         definition: The workflow to run. Provide either this or `driver`.
         driver: The agent that chooses the tools. Provide either this or `definition`.
-        policies: Action policy of each tool, by tool name. ActionPolicy gives the default.
+        policies: Action policy of each tool, by tool name, or a function that returns the
+            policy for the current state. ActionPolicy gives the default.
         codec: Converts the state to text and back. JSON by default.
         max_steps: Number of steps after which a run stops as "limit_reached".
 
@@ -59,7 +60,7 @@ class WorkflowRunner(Generic[State]):
         *,
         definition: WorkflowDefinition[State] | None = None,
         driver: AgentDriver[State] | None = None,
-        policies: Mapping[str, ActionPolicy] | None = None,
+        policies: Mapping[str, ActionPolicy | Callable[[State], ActionPolicy]] | None = None,
         codec: WorkflowCodec[State] | None = None,
         max_steps: int = 32,
     ):
@@ -79,7 +80,10 @@ class WorkflowRunner(Generic[State]):
         compiled = compile_workflow(definition, self.tools) if definition else None
         self.steps = {step.name: step for step in compiled.steps} if compiled else {}
         self.start_step = compiled.start if compiled else None
-        self.policies = {key: ActionPolicy(value) for key, value in (policies or {}).items()}
+        self.policies = {
+            name: rule if callable(rule) else ActionPolicy(rule)
+            for name, rule in (policies or {}).items()
+        }
         self.codec = codec or JsonCodec()
         self.max_steps = max_steps
 
@@ -114,15 +118,18 @@ class WorkflowRunner(Generic[State]):
         approve: bool | None = None,
         resolution: str | None = None,
         completed_state: State | object = _UNSET,
+        edited_state: State | object = _UNSET,
     ) -> RunResult[State]:
         """Continue a stopped run.
 
         Args:
             run_id: Identifier of the run.
             approve: Answer to a pending approval. True runs the tool, False rejects it.
-            resolution: Answer to an uncertain effect: "completed" if it took place, "retry" to
-                run the tool again.
+            resolution: "retry" runs the last step again, after an uncertain effect, a failure
+                or a used step budget. "completed" states that an uncertain effect took place.
             completed_state: The state after the effect. "completed" requires it.
+            edited_state: State to continue with, when the reviewer changes it or supplies a
+                missing input. It requires an approval.
 
         Returns:
             The state of the run when it stopped again. A run that waits for an answer is
@@ -136,6 +143,9 @@ class WorkflowRunner(Generic[State]):
         row = self.store.load(run_id)
         if row["workflow_id"] != self.identity:
             raise ValueError("run belongs to a different workflow")
+        edited = edited_state is not _UNSET
+        if edited and not (approve and row["status"] == "awaiting_approval"):
+            raise ValueError("an edited state requires the approval of a waiting run")
         if row["status"] == "awaiting_approval":
             if approve is None:
                 return self._result(row)
@@ -144,7 +154,11 @@ class WorkflowRunner(Generic[State]):
                 self.store.save(row, event=(_pending(row), "rejected"))
                 return self._result(row)
             _set(row, status="ready", approved=1, error="")
-            self.store.save(row, event=(_pending(row), "approved"))
+            if edited:
+                row["state"] = self.codec.encode(cast(State, edited_state))
+            self.store.save(
+                row, event=(_pending(row), "approved_with_edits" if edited else "approved")
+            )
         elif row["status"] == "uncertain":
             if resolution is None:
                 return self._result(row)
@@ -159,6 +173,14 @@ class WorkflowRunner(Generic[State]):
                 raise ValueError("resolution must be retry or completed")
             _set(row, status="ready", error="")
             self.store.save(row, event=(_pending(row), "retry_authorized"))
+        elif row["status"] in {"failed", "limit_reached"} and approve is None:
+            if resolution is None:
+                return self._result(row)
+            if resolution != "retry":
+                raise ValueError("a run that failed or used its steps can only be retried")
+            _set(row, status="ready", error="")
+            step = row["pending_tool"] or row["next_step"] or "driver"
+            self.store.save(row, event=(step, "retry_authorized"))
         elif approve is not None or resolution is not None:
             raise ValueError("run is not waiting for approval or resolution")
         if row["status"] != "ready":
@@ -205,9 +227,17 @@ class WorkflowRunner(Generic[State]):
                 _set(row, status="failed", error=f"unknown tool {tool_name!r}")
                 self.store.save(row)
                 return self._result(row)
-            policy = self.policies.get(tool_name)
-            if policy is None:
-                policy = ActionPolicy.FORBIDDEN if tool.external_effect else ActionPolicy.AUTOMATIC
+            try:
+                policy = self._policy(tool, row)
+            except Exception as exc:
+                _set(
+                    row,
+                    status="failed",
+                    pending_tool=tool_name,
+                    error=f"policy {tool_name}: {exc}",
+                )
+                self.store.save(row, event=(tool_name, "failed"))
+                return self._result(row)
             if policy == ActionPolicy.FORBIDDEN:
                 _set(row, status="forbidden", pending_tool=tool_name, error="action forbidden")
                 self.store.save(row, event=(tool_name, "forbidden"))
@@ -246,6 +276,12 @@ class WorkflowRunner(Generic[State]):
                 return self._result(row)
             if row["status"] == "completed":
                 return self._result(row)
+
+    def _policy(self, tool: WorkflowTool[State], row: RunRecord) -> ActionPolicy:
+        rule = self.policies.get(tool.name)
+        if rule is None:
+            return ActionPolicy.FORBIDDEN if tool.external_effect else ActionPolicy.AUTOMATIC
+        return ActionPolicy(rule(self.codec.decode(row["state"]))) if callable(rule) else rule
 
     def _branch(self, row: RunRecord, step: CompiledBranch[State]) -> None:
         row["step_count"] += 1
