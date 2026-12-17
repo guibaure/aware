@@ -145,3 +145,23 @@ def test_long_chain_with_empty_start():
     result = MatchingWorkflow(query_id=str, stages=stages).run({"item": 0}, "query")
     assert result.candidates.identities == ("item",)
     assert sum(s.path.startswith("retrieval.") for s in result.stage_snapshots) == 34
+
+
+def test_lexical_search_over_records_that_are_not_texts():
+    guides = {
+        "a": {"title": "Bike repair", "level": 2},
+        "b": {"title": "Garden tools", "level": 1},
+    }
+    pipeline = lexical_pipeline(
+        tokenize=lambda text: text.casefold().split(),
+        tokenizer_id="title-words-v1",
+        query_id=lambda q: q["id"],
+        query_text=lambda q: q["text"],
+        record_text=lambda guide: guide["title"],
+        method="overlap",
+        top_k=2,
+    )
+    flow = MatchingWorkflow(pipeline, eligible=lambda q, key, guide: guide["level"] <= q["level"])
+    query = {"id": "q", "text": "garden repair", "level": 1}
+    assert flow.run(guides, query).candidates.identities == ("b",)
+    assert flow.run(guides, {**query, "level": 2}).candidates.identities == ("a", "b")

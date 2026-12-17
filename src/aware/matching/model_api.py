@@ -26,6 +26,10 @@ from aware.matching.catalogue import SQLiteCatalogue
 from aware.matching.lexical import lexical_pipeline
 
 
+def _text(value: object, project: Callable[[object], str] | None) -> object:
+    return project(value) if project else value
+
+
 @dataclass(frozen=True)
 class ModelAPI:
     """Client of a server that implements the OpenAI API.
@@ -99,18 +103,29 @@ class ModelAPI:
             raise ValueError("Incomplete embedding response")
         return [row["embedding"] for row in ordered]
 
-    def reranker(self, model: str) -> MatchStage:
+    def reranker(
+        self,
+        model: str,
+        *,
+        query_text: Callable[[object], str] | None = None,
+        record_text: Callable[[object], str] | None = None,
+    ) -> MatchStage:
         """Return a stage that asks a chat model to order the current candidates.
 
         The stage sends the query and the records of the candidates to the server.
 
         Args:
             model: Name of the chat model.
+            query_text: Returns the text to send for a query. By default, the whole query.
+            record_text: Returns the text to send for a record. By default, the whole record.
         """
 
         def order(ctx: MatchContext) -> Sequence[str]:
             keys = ctx.current.identities
-            prompt = {"query": ctx.query, "documents": [ctx.catalogue[k] for k in keys]}
+            prompt = {
+                "query": _text(ctx.query, query_text),
+                "documents": [_text(ctx.catalogue[k], record_text) for k in keys],
+            }
             data = self._post(
                 "chat/completions",
                 {
@@ -157,6 +172,8 @@ def semantic_stage(
     store: SQLiteCatalogue | None = None,
     cache_queries: bool = True,
     space: str = "",
+    query_text: Callable[[object], str] | None = None,
+    record_text: Callable[[object], str] | None = None,
 ) -> MatchStage:
     """Rank eligible texts by cosine similarity, embedding each query once.
 
@@ -167,6 +184,8 @@ def semantic_stage(
         store: Where to cache the vectors. None disables the cache.
         cache_queries: Whether to cache the vectors of queries too.
         space: Identity of the embedding space. A store requires it.
+        query_text: Returns the text of a query. By default, the queries are texts.
+        record_text: Returns the text of a record. By default, the records are texts.
 
     Raises:
         ValueError: If a limit is not a positive integer, or the space is missing.
@@ -180,11 +199,13 @@ def semantic_stage(
     def search(ctx: MatchContext) -> CandidateBatch:
         if not ctx.catalogue:
             return CandidateBatch()
-        texts = [ctx.query, *ctx.catalogue.values()]
+        texts = [
+            _text(ctx.query, query_text),
+            *(_text(record, record_text) for record in ctx.catalogue.values()),
+        ]
         if any(not isinstance(x, str) or not x.strip() for x in texts):
             raise ValueError("Expected nonempty text")
-        documents = [str(x) for x in texts[1:]]
-        query = str(ctx.query)
+        query, *documents = [str(x) for x in texts]
         reusable = [query, *documents] if cache_queries else documents
         cached = store.vectors(space, reusable) if store else {}
         missing = list(dict.fromkeys(t for t in reusable if t not in cached))
@@ -225,6 +246,10 @@ def model_workflow(
     pool_size: int = 10,
     batch_size: int = 32,
     initial: Pipeline | None = None,
+    query_id: Callable[[object], str] | None = None,
+    query_text: Callable[[object], str] | None = None,
+    record_text: Callable[[object], str] | None = None,
+    eligible: Callable[[object, str, object], bool] | None = None,
 ) -> MatchingWorkflow:
     """Build a hybrid search: lexical and semantic rankings, fused, then reranked if asked.
 
@@ -242,8 +267,19 @@ def model_workflow(
         revision: Version of the model. A new value ignores the vectors cached before.
         pool_size: Number of candidates that each ranking keeps.
         batch_size: Largest number of texts in an embedding request.
-        initial: Pipeline to use as the lexical ranking, in place of the default one.
+        initial: Pipeline to use as the lexical ranking, in place of the default one. It
+            already reads the identifier and the text of a query.
+        query_id: Returns the identifier of a query. By default, the query as a string.
+        query_text: Returns the text of a query. By default, the query as a string.
+        record_text: Returns the text of a record. By default, the records are texts.
+        eligible: Whether a query may see a record, given the query, the identifier of the
+            record and the record. By default, it may see all of them.
+
+    Raises:
+        ValueError: If `initial` comes with `query_id` or `query_text`.
     """
+    if initial and (query_id or query_text):
+        raise ValueError("An initial pipeline provides query_id and query_text")
     if not cache:
         store = None
     elif store is None:
@@ -257,13 +293,15 @@ def model_workflow(
     lexical = initial or lexical_pipeline(
         tokenize=lambda s: s.casefold().split(),
         tokenizer_id="casefold-split-v1",
-        query_id=str,
-        query_text=str,
+        query_id=query_id or str,
+        query_text=query_text or str,
+        record_text=record_text,
         method="idf_cosine",
         top_k=pool_size,
     )
     return MatchingWorkflow(
         lexical,
+        eligible=eligible,
         stages={
             "semantic": semantic_stage(
                 lambda chunk: client.embed(embedding_model, chunk),
@@ -274,8 +312,13 @@ def model_workflow(
                 space=json.dumps(
                     [client.base_url.rstrip("/"), embedding_model, revision, "unit-f64-v1"]
                 ),
+                record_text=record_text,
             ),
             "hybrid": reciprocal_rank_fusion("initial", "semantic"),
-            **({"model": client.reranker(ranking_model)} if ranking_model else {}),
+            **(
+                {"model": client.reranker(ranking_model, record_text=record_text)}
+                if ranking_model
+                else {}
+            ),
         },
     )
