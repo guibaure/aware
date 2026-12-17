@@ -32,6 +32,7 @@ All notable changes are recorded here. The format follows
 - Testing, benchmarking and evaluation guide covering reference semantics, campaign
   recovery and baseline comparison.
 - Docstrings for the whole public API.
+- Action policies that depend on the state, given as a function.
 
 ### Changed
 
