@@ -34,6 +34,7 @@ All notable changes are recorded here. The format follows
 - Docstrings for the whole public API.
 - Action policies that depend on the state, given as a function.
 - Approvals that carry an edited state, for corrections and for human input.
+- Retry of a run that failed or used its step budget, from its last checkpoint.
 
 ### Changed
 
