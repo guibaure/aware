@@ -118,6 +118,7 @@ class WorkflowRunner(Generic[State]):
         approve: bool | None = None,
         resolution: str | None = None,
         completed_state: State | object = _UNSET,
+        edited_state: State | object = _UNSET,
     ) -> RunResult[State]:
         """Continue a stopped run.
 
@@ -127,6 +128,8 @@ class WorkflowRunner(Generic[State]):
             resolution: Answer to an uncertain effect: "completed" if it took place, "retry" to
                 run the tool again.
             completed_state: The state after the effect. "completed" requires it.
+            edited_state: State to continue with, when the reviewer changes it or supplies a
+                missing input. It requires an approval.
 
         Returns:
             The state of the run when it stopped again. A run that waits for an answer is
@@ -140,6 +143,9 @@ class WorkflowRunner(Generic[State]):
         row = self.store.load(run_id)
         if row["workflow_id"] != self.identity:
             raise ValueError("run belongs to a different workflow")
+        edited = edited_state is not _UNSET
+        if edited and not (approve and row["status"] == "awaiting_approval"):
+            raise ValueError("an edited state requires the approval of a waiting run")
         if row["status"] == "awaiting_approval":
             if approve is None:
                 return self._result(row)
@@ -148,7 +154,11 @@ class WorkflowRunner(Generic[State]):
                 self.store.save(row, event=(_pending(row), "rejected"))
                 return self._result(row)
             _set(row, status="ready", approved=1, error="")
-            self.store.save(row, event=(_pending(row), "approved"))
+            if edited:
+                row["state"] = self.codec.encode(cast(State, edited_state))
+            self.store.save(
+                row, event=(_pending(row), "approved_with_edits" if edited else "approved")
+            )
         elif row["status"] == "uncertain":
             if resolution is None:
                 return self._result(row)
