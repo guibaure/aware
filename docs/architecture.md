@@ -53,7 +53,9 @@ For each step the runner:
 1. stops with `limit_reached` if `max_steps` is exhausted (branches count as steps, and
    subworkflows share the budget);
 2. resolves the policy: the configured one, otherwise `FORBIDDEN` for a tool with
-   `external_effect=True` and `AUTOMATIC` for any other;
+   `external_effect=True` and `AUTOMATIC` for any other. The configuration can be a function
+   of the state, for example to ask for approval above an amount. If it raises an error, the
+   tool does not run;
 3. stops with `forbidden`, or with `awaiting_approval` if approval has not been given;
 4. derives the idempotency key `sha256(run_id:step_count:tool)` and calls the tool;
 5. checkpoints the new state, step count and next step together with an event.

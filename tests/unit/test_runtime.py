@@ -1,3 +1,5 @@
+import pytest
+
 from aware import (
     ActionPolicy,
     SQLiteRunStore,
@@ -121,3 +123,40 @@ def test_uncertain_effect_can_be_resolved_without_repeating_tool(tmp_path):
     )
     assert (resolved.status, resolved.state) == ("completed", {"submitted": True})
     assert len(calls) == 1
+
+
+def _payment_runner(tmp_path, tool, policy, **options):
+    return WorkflowRunner(
+        {"pay": tool},
+        SQLiteRunStore(tmp_path / "runs.sqlite3"),
+        definition=WorkflowDefinition("pay", (Step("pay", "pay"),), "pay"),
+        policies={"pay": policy},
+        **options,
+    )
+
+
+def _limit(state):
+    if state["amount"] > 1000:
+        return ActionPolicy.FORBIDDEN
+    return ActionPolicy.APPROVAL if state["amount"] > 100 else ActionPolicy.AUTOMATIC
+
+
+@pytest.mark.parametrize(
+    "amount,status,paid",
+    [(50, "completed", [50]), (500, "awaiting_approval", []), (5000, "forbidden", [])],
+)
+def test_policy_can_depend_on_the_state(tmp_path, amount, status, paid):
+    calls = []
+    tool = WorkflowTool(
+        "pay", lambda state, key: calls.append(state["amount"]) or state, external_effect=True
+    )
+    assert _payment_runner(tmp_path, tool, _limit).start({"amount": amount}).status == status
+    assert calls == paid
+
+
+@pytest.mark.parametrize("rule", [lambda state: "unknown", lambda state: state["missing"]])
+def test_policy_that_fails_never_runs_the_tool(tmp_path, rule):
+    tool = WorkflowTool("pay", lambda state, key: pytest.fail("the tool ran"), external_effect=True)
+    result = _payment_runner(tmp_path, tool, rule).start({"amount": 1})
+    assert result.status == "failed"
+    assert result.error.startswith("policy pay: ")
