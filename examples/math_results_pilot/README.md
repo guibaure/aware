@@ -37,7 +37,7 @@ The baseline recalls are:
 | Shared identifiers | 12.22% | 25.36% | 32.45% |
 | IDF cosine | 12.61% | 28.81% | 41.38% |
 
-These are macro averages: for each problem, divide retrieved annotated references by the references for that problem, then average the 50 per-problem recalls. An unlabelled pair is unknown, not negative. The 12 problems with more than 50 references cap maximum Recall@50 at 89.01%.
+These are macro averages: for each problem, divide retrieved annotated references by the references for that problem, then average the 50 per-problem recalls. An unlabelled pair is unknown, not negative. A problem has 33.6 references on average, so even a perfect ranking would stop at 16.53% for Recall@1, 64.41% for Recall@10 and 89.01% for Recall@50.
 
 ## Embeddings and hybrid ranking
 
