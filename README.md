@@ -11,10 +11,10 @@ AWARE is a Python library for building tool-using workflows, controlling externa
 ## What it provides
 
 - **Workflow execution** — Declare steps, branches and reusable subworkflows, or let an agent driver choose a tool.
-- **Action controls** — Set tools to automatic, approval-required or forbidden. Tools with external effects require an explicit policy.
-- **Recovery** — Checkpoint every workflow transition in SQLite or a supplied store. Resolve uncertain external effects without silently replaying them.
+- **Action controls** — Set tools to automatic, approval-required or forbidden, always or according to the state of the run. Tools with external effects require an explicit policy. A reviewer can edit the state while approving.
+- **Recovery** — Checkpoint every workflow transition in SQLite or a supplied store. Retry a failed step from the last checkpoint. Resolve uncertain external effects without silently replaying them.
 - **Benchmark campaigns** — Evaluate named configurations on the same cases. Persist results, resume completed cases, compare baselines and check deployment bounds.
-- **Composable matching** — Combine lexical, semantic, hybrid and model-backed stages over application records. Keep domain rules in the application and store reusable embeddings in SQLite when needed.
+- **Composable matching** — Combine lexical, semantic, hybrid and model-backed stages over application records of any type. Keep domain rules in the application and store reusable embeddings in SQLite when needed.
 
 ## Install
 
@@ -97,9 +97,45 @@ print(result.candidates.identities)  # ('guide-1',)
 
 The matching workflow supports any number of ordered search, fusion, filter and rerank stages. Embedding and LLM API calls are injected as ordinary Python callbacks. The optional HTTP adapter uses OpenAI-compatible endpoints and SQLite-backed vector caching. It adds no runtime dependency.
 
+## Try it on the maths dataset
+
+The [Math Results Pilot](examples/math_results_pilot/README.md) holds 50 formal theorems and 882 Lean declarations. For each theorem, AWARE ranks the declarations, and the evaluation counts those that its proof really cites. You need [uv](https://docs.astral.sh/uv/) and [Git LFS](https://git-lfs.com/):
+
+```console
+git clone https://github.com/guibaure/aware.git
+cd aware
+git lfs pull
+uv sync
+```
+
+Search the declarations for one theorem:
+
+```console
+uv run python -m examples.math_results_pilot.pilot --problem math-001 --top-k 5
+```
+
+Evaluate the two lexical rankings, then the semantic and hybrid ones, on all 50 theorems. The second command reads the committed embeddings, so it calls no model:
+
+```console
+uv run python -m examples.math_results_pilot.pilot
+uv run python -m examples.math_results_pilot.run_benchmark --offline
+```
+
+These commands give the following results. Recall@K is the share of the cited declarations found in the first K, averaged over the theorems:
+
+| Ranking | Recall@1 | Recall@10 | Recall@50 |
+| --- | ---: | ---: | ---: |
+| Shared identifiers | 12.22% | 25.36% | 32.45% |
+| IDF cosine | 12.61% | 28.81% | **41.38%** |
+| Semantic, with MiniLM embeddings | **12.98%** | 25.26% | 34.30% |
+| Hybrid, IDF and semantic fused | 12.72% | **29.96%** | 39.54% |
+| *Best possible ranking* | *16.53%* | *64.41%* | *89.01%* |
+
+No ranking can reach 100%, because a proof can cite more than K declarations: 12 theorems cite more than 50. On a machine with two CPUs, the hybrid run took 35.8 seconds when it had to embed the 836 texts, and 3.1 seconds with the cached embeddings. The [report](examples/math_results_pilot/results/performance.json) records the method, the model, the timings and a digest of each ranking.
+
 ## Examples
 
-The [examples folder](examples/README.md) holds four, from a document review with simulated approval to a measured retrieval benchmark on 50 Lean theorems.
+The [examples folder](examples/README.md) holds three more: a document review with simulated approval, a hybrid search and a casting benchmark.
 
 ## Evaluation and benchmarking
 
@@ -107,7 +143,7 @@ The [examples folder](examples/README.md) holds four, from a document review wit
 - Use `BenchmarkRunner` to compare configurations, persist case results and resume interrupted campaigns.
 - Use `compare_baseline`, `paired_comparison` and `validate_predeployment` to assess a candidate workflow.
 
-The complete [testing, benchmarking and evaluation guide](docs/testing-and-evaluation.md) explains the APIs and their limits. The [Math Results Pilot report](examples/math_results_pilot/results/performance.json) records actual Recall@K measurements, local embedding model details, cache calls and timings.
+The complete [testing, benchmarking and evaluation guide](docs/testing-and-evaluation.md) explains the APIs and their limits.
 
 ## Project documents
 
