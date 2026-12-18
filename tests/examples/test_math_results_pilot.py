@@ -12,6 +12,7 @@ from examples.math_results_pilot.pilot import evaluate, load_pilot, pipeline
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 ROOT = REPOSITORY / "examples/math_results_pilot/data"
+RESULTS = REPOSITORY / "examples/math_results_pilot/results"
 
 
 @pytest.mark.parametrize("weighted,expected", [(False, 0.32451349), (True, 0.41376648)])
@@ -82,6 +83,37 @@ def test_cli(tmp_path):
     r = cli(tmp_path, "--output", str(out))
     assert r.returncode == 0 and "Missing notice" in r.stderr
     assert len(json.loads(out.read_text())["overlap"]["rankings"]) == 50
+
+
+def replay(database, *args):
+    module = "examples.math_results_pilot.run_benchmark"
+    return subprocess.run(
+        [sys.executable, "-m", module, "--offline", "--database", str(database), *args],
+        cwd=REPOSITORY,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_replay_gives_the_recorded_rankings(tmp_path):
+    database = tmp_path / "embeddings.sqlite3"
+    shutil.copy(RESULTS / database.name, database)
+    if database.read_bytes().startswith(b"version "):
+        pytest.skip("the embedding cache is still a Git LFS pointer")
+    out = tmp_path / "replay.json"
+    r = replay(database, "--output", str(out))
+    assert r.returncode == 0, r.stderr
+    report = json.loads(out.read_text())
+    experiment = json.loads((RESULTS / "performance.json").read_text())["embedding_experiment"]
+    assert report["ranked_id_sha256"] == experiment["runs"]["warm"]["ranked_id_sha256"]
+    assert report["embedding_api_calls"] == 0
+
+
+def test_replay_needs_the_git_lfs_contents(tmp_path):
+    pointer = tmp_path / "embeddings.sqlite3"
+    pointer.write_text("version https://git-lfs.github.com/spec/v1\n")
+    r = replay(pointer)
+    assert r.returncode == 2 and "git lfs pull" in r.stderr
 
 
 def test_search_snapshot(tmp_path):
