@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to follow
+[Semantic Versioning](https://semver.org/) once it leaves alpha.
+
+## [Unreleased]
+
+### Added
+
+- Workflow definitions with steps, branches and reusable subworkflows, compiled into one
+  graph with qualified step names.
+- `WorkflowRunner` with an explicit `ActionPolicy` per tool, approval, a step limit and
+  an agent-driver mode.
+- Checkpoints and events saved in one transaction, in SQLite or in a custom `RunStore`.
+- Recovery of runs that wait for approval, and of external effects that were interrupted
+  (`uncertain`), with a stable idempotency key.
+- Evaluation cases, results, binary and state metrics, and paired comparisons.
+- Resumable benchmark campaigns with atomic case reservations, baseline comparison and
+  pre-deployment validation.
+- Matching pipelines with preparation, retrieval, matching and reranking, per-stage
+  outcomes and traces, and refined and fusion retrievers.
+- Examples: document review and casting.
+- Typed package (`py.typed`), `mypy --strict`, Ruff, and a CI workflow for Python 3.11
+  to 3.15.
+- Ordered matching workflows with custom scoring, reciprocal-rank fusion, validated model
+  reranking and eligibility filtering.
+- Optional OpenAI-compatible embedding and reranking adapter with persistent SQLite
+  catalogue and embedding cache.
+- Math Results Pilot with the source dataset, lexical baseline metrics, locally generated
+  embedding experiment and replayable cache.
+- Testing, benchmarking and evaluation guide covering reference semantics, campaign
+  recovery and baseline comparison.
+- Docstrings for the whole public API.
+- Action policies that depend on the state, given as a function.
+- Approvals that carry an edited state, for corrections and for human input.
+- Retry of a run that failed or used its step budget, from its last checkpoint.
+- Lexical, semantic and hybrid search over records of any type, with functions that return
+  the text of a query and of a record, and eligibility rules in `model_workflow`.
+
+### Changed
+
+- Python 3.11 is the oldest supported version. Python 3.10 reached its end of life in
+  October 2026.
+- `str()` and `format()` of a public enum member return its value, such as `approval`.
+- The model adapter is imported from `aware.matching.model_api`.
+- The examples run from a clone of the repository, with `python -m examples.<name>`. The
+  package no longer includes them.
+
+### Fixed
+
+- The SQLite stores and `SQLiteCatalogue` close every connection after use.

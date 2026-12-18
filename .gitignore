@@ -92,6 +92,15 @@
 *.pkl
 *.sqlite
 *.sqlite3
+!/examples/math_results_pilot/results/embeddings.sqlite3
 *.tdb
 *.DS_Store
 __pycache__/
+
+# Python environments, tool caches, and build output
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+/dist/

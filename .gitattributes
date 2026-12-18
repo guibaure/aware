@@ -1,0 +1,5 @@
+# Check text files out with LF everywhere, so the dataset checksums hold on Windows too.
+* text=auto eol=lf
+
+# Store binary files with Git LFS.
+*.sqlite3 filter=lfs diff=lfs merge=lfs -text

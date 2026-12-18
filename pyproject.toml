@@ -1,0 +1,91 @@
+[project]
+name = "aware"
+version = "0.1.0"
+description = "Agentic Workflow Automation, Recovery & Evaluation"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Guibauré", email = "guibaure@pm.me" }]
+keywords = ["agents", "workflow", "evaluation", "benchmark", "human-in-the-loop"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/guibaure/aware"
+Documentation = "https://github.com/guibaure/aware/tree/main/docs"
+Changelog = "https://github.com/guibaure/aware/blob/main/CHANGELOG.md"
+Issues = "https://github.com/guibaure/aware/issues"
+
+[dependency-groups]
+dev = [
+    "mypy",
+    "pre-commit",
+    "pytest",
+    "pytest-cov",
+    "ruff",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+# Leave out the examples: their dataset has third-party licence terms.
+only-include = ["src", "tests/unit", "tests/integration", "CHANGELOG.md"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aware"]
+
+[tool.pytest.ini_options]
+addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers"]
+filterwarnings = ["error"]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+
+[tool.coverage.run]
+branch = true
+source = ["aware"]
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 85
+skip_covered = true
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["B", "C4", "D", "E", "F", "I", "N", "RUF", "S", "SIM", "TID", "UP"]
+# The class docstring documents the constructor arguments and what they must satisfy.
+ignore = ["D105", "D107"]
+
+[tool.ruff.lint.per-file-ignores]
+"examples/**" = ["D"]
+"tests/**" = ["D", "S101", "S603"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.mypy]
+files = ["src", "examples"]
+python_version = "3.11"
+strict = true
+
+[[tool.mypy.overrides]]
+# Optional packages of the local embedding server, listed in its requirements file.
+module = ["numpy", "onnxruntime", "tokenizers"]
+ignore_missing_imports = true
