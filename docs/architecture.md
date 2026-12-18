@@ -60,6 +60,9 @@ For each step the runner:
 4. derives the idempotency key `sha256(run_id:step_count:tool)` and calls the tool;
 5. checkpoints the new state, step count and next step together with an event.
 
+Tools are synchronous functions. Wrap an asynchronous one with `asyncio.run`, and start the
+runner with `asyncio.to_thread` from an asynchronous application.
+
 ### Run lifecycle
 
 ```mermaid
