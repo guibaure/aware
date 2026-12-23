@@ -29,7 +29,7 @@ This benchmark API compares configuration outputs and safely resumes work. It do
 
 ## Measure retrieval quality
 
-Matching evaluation needs an ordered list of candidate IDs and known relevant IDs for each query. `recall_at_k` returns the fraction of a query's relevant IDs present in its first K candidates. The math pilot averages that fraction equally across 50 problems at K = 1, 10 and 50.
+Matching evaluation needs an ordered list of candidate IDs and known relevant IDs for each query. `recall_at_k` returns the fraction of a query's relevant IDs present in its first K candidates. `precision_at_k` returns the fraction of the first K places that hold a relevant ID, so an empty place counts as wrong. The math pilot averages that fraction equally across 50 problems at K = 1, 10 and 50.
 
 The metric measures retrieval of direct theorem or axiom references in the supplied Lean proof. It does not prove that the declaration is mathematically necessary. An absent annotation remains unknown. The pilot has no held-out split and is not representative of the mathematical literature.
 
