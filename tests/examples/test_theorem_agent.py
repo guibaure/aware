@@ -1,11 +1,32 @@
+import json
+import re
 import shutil
 import subprocess
+import sys
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
+from urllib.parse import urlencode
 
 import pytest
 
 from aware.matching.model_api import ModelAPI
+from examples.math_results_pilot.pilot import DATA, load_pilot
+from examples.theorem_agent import run
+from examples.theorem_agent.agent import (
+    REPLIES,
+    Series,
+    agent_tools,
+    append_rows,
+    make_runner,
+    parse_call,
+    read_rows,
+    reviewed_examples,
+)
+from examples.theorem_agent.evaluate import report
 from examples.theorem_agent.model import SETTINGS, Placeholder, connect, settings
+from examples.theorem_agent.review import Reviews, address, make_server
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
@@ -14,6 +35,48 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 def no_settings(monkeypatch):
     for name in SETTINGS:
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(scope="module")
+def pilot():
+    return load_pilot(DATA)
+
+
+class Scripted:
+    """Answers with prepared replies. An exception among them is raised."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.seen = []
+
+    def chat(self, model, messages, **options):
+        self.seen.append(messages)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        text = reply if isinstance(reply, str) else json.dumps(reply)
+        usage = {"prompt_tokens": 10, "completion_tokens": 1}
+        return {"choices": [{"message": {"content": text}}], "usage": usage}
+
+
+def suggestion(result_id, theorem_quote="", declaration_quote="", reason="Because."):
+    return {
+        "id": result_id,
+        "reason": reason,
+        "theorem_quote": theorem_quote,
+        "declaration_quote": declaration_quote,
+    }
+
+
+def start(pilot, folder, model, problem="math-001", series=None):
+    series = series or Series("agent", "m")
+    runner = make_runner(folder, agent_tools(pilot, model, "m"))
+    return runner.start(series.start_state(pilot, problem), run_id=f"{series.label}:{problem}")
+
+
+def answers(result):
+    """The JSON that the model received after each of its replies."""
+    return [json.loads(m["content"]) for m in result.state["messages"][3::2]]
 
 
 def test_settings_come_from_the_file_then_from_the_environment(tmp_path, monkeypatch):
@@ -60,3 +123,312 @@ def test_git_ignores_the_key(name, ignored):
         pytest.skip("not a Git checkout")
     done = subprocess.run([git, "check-ignore", "-q", name], cwd=REPOSITORY)
     assert done.returncode == (0 if ignored else 1)
+
+
+@pytest.mark.parametrize("approach", ["rerank", "agent"])
+def test_the_placeholder_runs_until_the_review(pilot, tmp_path, approach):
+    series = Series(approach, "placeholder")
+    runner = make_runner(tmp_path, agent_tools(pilot, Placeholder(), "placeholder"))
+    run.run_series(pilot, series, 2, runner, tmp_path)
+    file = tmp_path / "runs" / f"{series.label}.jsonl"
+    rows = read_rows(file)
+    assert [row["problem_id"] for row in rows] == ["math-001", "math-002"]
+    idf = [hit.id for hit in pilot.search("math-001", top_k=10)]
+    assert [s["id"] for s in rows[0]["suggestions"]] == idf
+    assert all(s["reason"].startswith("Placeholder") for s in rows[0]["suggestions"])
+    assert len(rows[0]["searches"]) == (approach == "agent")
+    waiting = runner.resume(rows[0]["run_id"])
+    assert (waiting.status, waiting.pending_tool) == ("awaiting_approval", "record_decisions")
+    # Neither command needs a model again: the file, then the store, hold the answers.
+    runner = make_runner(tmp_path, agent_tools(pilot, Scripted(), "placeholder"))
+    run.run_series(pilot, series, 2, runner, tmp_path)
+    assert read_rows(file) == rows
+    file.unlink()
+    run.run_series(pilot, series, 2, runner, tmp_path)
+    assert read_rows(file) == rows
+
+
+def test_the_model_hears_about_its_mistakes(pilot, tmp_path):
+    problem = pilot.problems["math-045"]
+    excluded = problem["candidate_exclusions"][0]
+    text = problem["query"]["formal_statement"] + " Polynomial.nothing"
+    model = Scripted(
+        f"I start from {{F : Type u}}.\n```json\n{json.dumps({'search': text})}\n```",
+        "",
+        {"delete": "everything"},
+        '{"search": "Finset.sum"} then {"submit": []}',
+        {"search": ["Finset.sum"]},
+        {"read": [excluded]},
+        {"submit": [suggestion("a"), suggestion("a")]},
+        {"submit": [suggestion("a")]},
+    )
+    result = start(pilot, tmp_path, model, "math-045")
+    first, *errors = answers(result)
+    assert len(first["results"]) == 20 and excluded not in str(first)
+    assert first["not_in_the_catalogue"][-1] == "Polynomial.nothing"
+    assert [list(error) for error in errors] == [["error", "replies_left"]] * 6
+    assert [error["replies_left"] for error in errors] == [8, 7, 6, 5, 4, 3]
+    assert result.state["searches"] == [text]
+    assert [s["id"] for s in result.state["suggestions"]] == ["a"]
+    assert result.state["usage"] == {"prompt_tokens": 80, "completion_tokens": 8}
+    assert all(message["content"] for messages in model.seen for message in messages)
+
+
+def test_a_model_that_never_submits_suggests_nothing(pilot, tmp_path):
+    model = Scripted(*["No idea."] * 20)
+    result = start(pilot, tmp_path, model)
+    assert len(model.seen) == REPLIES
+    assert result.state["suggestions"] == []
+
+
+def test_checks_show_what_is_wrong(pilot, tmp_path):
+    problem = pilot.problems["math-045"]
+    theorem = problem["query"]["formal_statement"]
+    own, other = (
+        next(k for k, r in pilot.results.items() if (r["source_id"] == problem["source_id"]) is own)
+        for own in (True, False)
+    )
+    text = pilot.results[own]["formal_type"]
+    rows = [
+        suggestion(own, theorem[5:40].replace(" ", "\n  "), text[:20]),
+        suggestion(other, "not in the theorem", text[:5] + " … " + text[-5:]),
+        suggestion("result-invented", theorem[:20]),
+        suggestion(problem["candidate_exclusions"][0], theorem[:20]),
+    ]
+    result = start(pilot, tmp_path, Scripted({"submit": rows}), "math-045")
+    good, wrong, invented, hidden = (s["checks"] for s in result.state["suggestions"])
+    assert all(good.values())
+    assert wrong == {
+        "candidate": True,
+        "theorem_quote": False,
+        "declaration_quote": False,
+        "same_library": False,
+    }
+    assert not invented["candidate"] and not invented["declaration_quote"]
+    assert not hidden["candidate"]
+
+
+def test_parse_call_needs_exactly_one_call():
+    assert parse_call('{F : Type} {} {"read": ["a"]}', ["read"]) == {"tool": "read", "value": ["a"]}
+    for text in ("", '{"read": 1, "search": 2}', '{"search": "x"}', '{"read": 1} {"read": 2}', "{"):
+        with pytest.raises(ValueError, match="one JSON object"):
+            parse_call(text, ["read"])
+
+
+def test_a_failed_call_is_retried_from_the_last_checkpoint(pilot, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(run, "PAUSES", (0, 0))
+    busy = RuntimeError("Model endpoint returned HTTP 429: slow down")
+    submit = {"submit": [suggestion("a")]}
+    model = Scripted({"search": "Finset.sum"}, busy, TimeoutError("late"), submit)
+    series = Series("agent", "m")
+    runner = make_runner(tmp_path, agent_tools(pilot, model, "m"))
+    run.run_series(pilot, series, 1, runner, tmp_path)
+    assert [len(messages) for messages in model.seen] == [2, 4, 4, 4]
+    assert "slow down" in capsys.readouterr().out
+    assert len(read_rows(tmp_path / "runs" / f"{series.label}.jsonl")) == 1
+
+
+def test_a_wrong_key_stops_at_once_and_the_next_command_continues(pilot, tmp_path):
+    refused = RuntimeError("Model endpoint returned HTTP 401: wrong key")
+    model = Scripted({"search": "Finset.sum"}, refused, {"submit": [suggestion("a")]})
+    series = Series("agent", "m")
+    runner = make_runner(tmp_path, agent_tools(pilot, model, "m"))
+    with pytest.raises(SystemExit, match=r"math-001 stopped as uncertain: .*wrong key"):
+        run.run_series(pilot, series, 1, runner, tmp_path)
+    assert len(model.seen) == 2
+    run.run_series(pilot, series, 1, runner, tmp_path)
+    assert len(model.seen) == 3
+
+
+def decide(problem, result_id, decision="accept", label="x"):
+    return {
+        "run_id": f"{label}:{problem}",
+        "problem_id": problem,
+        "result_id": result_id,
+        "decision": decision,
+        "note": "why",
+    }
+
+
+def test_the_agent_learns_from_other_families_only(pilot, tmp_path):
+    ids = list(pilot.results)
+    family = pilot.problems["math-001"]["family_id"]
+    others = [k for k, p in pilot.problems.items() if p["family_id"] != family][:5]
+    rows = [decide(problem, ids[0], "reject") for problem in ("math-001", "math-002", *others)]
+    rows.append(decide(others[0], "result-invented"))
+    examples = reviewed_examples(pilot, "math-001", rows)
+    assert len(examples) == 3
+    hidden = [
+        pilot.problems[k]["query"]["formal_statement"][:400] for k in ("math-001", "math-002")
+    ]
+    assert not any(example["theorem"].startswith(text) for example in examples for text in hidden)
+    assert [d["decision"] for example in examples for d in example["decisions"]] == ["reject"] * 3
+    learning = Series("agent-with-decisions", "m", tuple(rows))
+    result = start(pilot, tmp_path, Scripted({"submit": [suggestion("a")]}), series=learning)
+    assert json.loads(result.state["messages"][1]["content"])["reviewed_examples"] == examples
+    assert learning.version != Series("agent-with-decisions", "m", tuple(rows[:3])).version
+
+
+def test_report(pilot, tmp_path):
+    references = pilot.references()
+    problem = next(key for key, ids in references.items() if len(ids) >= 10)
+    cited = sorted(references[problem])[:5]
+    wrong = next(key for key in pilot.results if key not in references[problem])
+    row = {"approach": "agent", "model": "m", "version": "v", "problem_id": problem}
+    row |= {"run_id": f"x:{problem}", "suggestions": [suggestion(i) for i in (*cited, wrong)]}
+    append_rows(tmp_path / "runs" / "x.jsonl", [row])
+    append_rows(
+        tmp_path / "decisions.jsonl",
+        [decide(problem, wrong), decide(problem, cited[0]), decide(problem, cited[1], "reject")],
+    )
+    text = report(pilot, tmp_path)
+    cells = {
+        line[0]: line[1:]
+        for line in (re.split(r"\s*\|\s*", row.strip("| ")) for row in text.splitlines())
+    }
+    # The README of the pilot gives the same recalls.
+    assert cells["IDF"][:7] == ["50", "72.0%", "40.4%", "27.4%", "12.6%", "25.6%", "28.8%"]
+    assert cells["Shared identifiers"][6] == "25.4%"
+    if "Hybrid" in cells:  # Needs the embeddings, which Git LFS holds.
+        assert cells["Semantic"][6] == "25.3%" and cells["Hybrid"][6] == "30.0%"
+    assert cells["LLM agent, m, v"][:4] == ["1", "100.0%", "100.0%", "50.0%"]
+    assert cells["LLM agent, m, v"][-1] == "2 of 3"
+    # One theorem cannot tell two approaches apart, so it gets no margin.
+    assert cells["Shared identifiers"][7] == "-7.0 ± 2.9"
+    assert cells["LLM agent, m, v"][7] == "too few"
+    assert "LLM choosing from IDF's first 20, not run yet" in cells
+    assert "accepted 2 (1 not cited by the known proof) and rejected 1 (1 cited by it)" in text
+
+
+@pytest.fixture
+def site(pilot, tmp_path):
+    rows = [
+        suggestion("result-invented", "<b>quote</b>", reason="<script>alert(1)</script>"),
+        suggestion(next(iter(pilot.results)), "∀", "∀"),
+    ]
+    model = Scripted({"submit": rows}, {"submit": rows})
+    runner = make_runner(tmp_path, agent_tools(pilot, model, "m"))
+    run.run_series(pilot, Series("agent", "m"), 2, runner, tmp_path)
+    with make_server(Reviews(pilot, tmp_path, "Ada <i>", "analyst"), 0) as server:
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+
+        def request(method, path, form=None, **headers):
+            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            host = f"127.0.0.1:{server.server_port}"
+            sent = {"Host": host, "Origin": f"http://{host}", **headers}
+            connection.request(method, path, urlencode(form or {}), sent)
+            response = connection.getresponse()
+            body = response.read().decode()
+            connection.close()
+            return response.status, body
+
+        try:
+            yield request, tmp_path
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+NOTE = "It does <u>not</u>\u2028exist"  # This separator also ends a line, for some readers.
+FORM = {"decision-1": "reject", "note-1": NOTE, "decision-2": "accept"}
+
+
+def test_review(pilot, site):
+    request, folder = site
+    first, second = (address(f"{Series('agent', 'm').label}:math-00{n}") for n in (1, 2))
+    status, index = request("GET", "/")
+    assert status == 200 and "0 of 2 runs reviewed" in index and "To review" in index
+    status, page = request("GET", first)
+    assert status == 200 and "Ada &lt;i&gt;" in page
+    assert "&lt;script&gt;" in page and "<script" not in page and "<b>quote" not in page
+    assert "Not found" in page and "Not among the candidates" in page and "known proof" in page
+    assert "What it missed" not in page and "does not cite" not in page
+
+    assert request("POST", first, {"decision-1": "reject"})[0] == 409
+    assert request("POST", first, FORM)[0] == 303
+    decisions = read_rows(folder / "decisions.jsonl")
+    assert [(d["decision"], d["note"]) for d in decisions] == [
+        ("reject", NOTE),
+        ("accept", ""),
+    ]
+    assert {(d["problem_id"], d["reviewer"], d["role"]) for d in decisions} == {
+        ("math-001", "Ada <i>", "analyst")
+    }
+    page = request("GET", first)[1]
+    assert "What it missed" in page and "&lt;u&gt;not" in page and "<u>" not in page
+    assert "1 of 2 runs reviewed" in request("GET", "/")[1]
+
+    # A colleague who clones the repository has the records, but not the checkpoints.
+    (folder / "runs.sqlite3").unlink()
+    assert request("POST", first, FORM)[0] == 409
+    assert request("POST", second, FORM)[0] == 303
+    assert len(read_rows(folder / "decisions.jsonl")) == 4
+    assert "Everything is reviewed" in request("GET", "/")[1]
+
+
+def test_review_refuses_other_sites(site):
+    request, folder = site
+    run_address = address(f"{Series('agent', 'm').label}:math-001")
+    assert request("GET", "/", Host="evil.example")[0] == 403
+    assert request("POST", run_address, FORM, Origin="http://evil.example")[0] == 403
+    assert request("GET", "/run?id=unknown")[0] == 404
+    assert not (folder / "decisions.jsonl").exists()
+
+
+@pytest.fixture
+def command(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(run, "RESULTS", tmp_path)
+    monkeypatch.setattr(run, "settings", lambda: settings(tmp_path / ".env"))
+
+    def execute(*args):
+        monkeypatch.setattr(sys, "argv", ["run", *args])
+        run.main()
+        return capsys.readouterr().out
+
+    return execute
+
+
+def test_run_without_a_model(command, tmp_path, capsys):
+    assert "a placeholder answered" in command("--limit", "1")
+    assert len(list((tmp_path / "placeholder/runs").glob("*.jsonl"))) == 2
+    for args, message in [
+        (["agent-with-decisions"], "no decision is recorded"),
+        (["other"], "unknown approach other"),
+        (["--limit", "0"], "must be positive"),
+    ]:
+        with pytest.raises(SystemExit):
+            command(*args)
+        assert message in capsys.readouterr().err
+
+
+def test_run_with_a_model_named_in_the_file(command, tmp_path):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, self.headers["Authorization"], body["model"]))
+            reply = {**Placeholder().chat(**body), "usage": {"prompt_tokens": 1_000}}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(reply).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        (tmp_path / ".env").write_text(
+            f"MODEL_BASE_URL={url}\nMODEL_API_KEY=secret\nAGENT_MODEL=team/model:9b\n"
+        )
+        try:
+            printed = command("agent", "--limit", "2")
+        finally:
+            server.shutdown()
+            thread.join()
+    assert requests == [("/v1/chat/completions", "Bearer secret", "team/model:9b")] * 4
+    assert "4,000 tokens read and 0 written for 2 theorems: about 100,000 and 0 for all" in printed
+    assert "placeholder" not in printed and "| LLM agent, team/model:9b, " in printed
+    (file,) = (tmp_path / "runs").iterdir()
+    assert file.name.startswith("agent-team-model-9b-")
+    assert "secret" not in printed + file.read_text(encoding="utf8")
