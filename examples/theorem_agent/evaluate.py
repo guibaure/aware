@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
 from aware.evaluation import (
@@ -29,7 +29,37 @@ from examples.theorem_agent.agent import APPROACHES, RESULTS, read_rows
 RANKS = (1, 5, 10)
 METRICS = tuple(f"{letter}@{k}" for letter in "PR" for k in RANKS)
 ENOUGH = 20  # Theorems. The margin itself is unreliable below.
+# Families kept for the scores. Once somebody tunes the instructions on them, their scores prove
+# nothing. They are the first ones by the SHA-256 of their names, up to ENOUGH theorems. The draw
+# left out the families of the first trials, and PFR, whose ten theorems come from one project.
+HELD_OUT = frozenset(
+    {
+        "banach-fixed",
+        "basel",
+        "bernoulli",
+        "cauchy-schwarz",
+        "de-moivre",
+        "dominated-convergence",
+        "euler-totient",
+        "fundamental-calculus",
+        "galois",
+        "hahn-banach",
+        "intermediate-value",
+        "quadratic-reciprocity",
+        "radon-nikodym",
+        "rolle",
+        "sylow",
+        "urysohn",
+        "weierstrass",
+        "wilson",
+        "yoneda",
+    }
+)
 Rankings = Mapping[str, Sequence[str]]
+
+
+def held_out(pilot: Pilot) -> list[str]:
+    return [key for key, row in pilot.problems.items() if row["family_id"] in HELD_OUT]
 
 
 def embedding_rankings(pilot: Pilot) -> dict[str, Rankings]:
@@ -107,18 +137,23 @@ def reviewed(decisions: Sequence[Row], references: Mapping[str, set[str]]) -> st
     )
 
 
-def report(pilot: Pilot, folder: Path = RESULTS) -> str:
-    """Return the comparison as a Markdown table, followed by what the reviewers found."""
+def report(pilot: Pilot, folder: Path = RESULTS, theorems: Collection[str] | None = None) -> str:
+    """Return the comparison as a Markdown table, followed by what the reviewers found.
+
+    By default, it covers every theorem.
+    """
     references = pilot.references()
-    problems = list(pilot.problems)
+    problems = [key for key in pilot.problems if theorems is None or key in theorems]
     idf = {r.query_id: r.candidates.identities for r in pilot.rank(problems, "idf_cosine", 10)}
     overlap = {r.query_id: r.candidates.identities for r in pilot.rank(problems, "overlap", 10)}
     baseline = score(references, idf)
-    decisions = read_rows(folder / "decisions.jsonl")
+    decisions = [
+        row for row in read_rows(folder / "decisions.jsonl") if row["problem_id"] in problems
+    ]
     lines = [["Approach", "Theorems", *METRICS, "P@10 against IDF", "Accepted"]]
 
     def add(name: str, rankings: Rankings, accepted: str = "") -> None:
-        rows = score(references, rankings)
+        rows = score(references, {key: rankings[key] for key in problems if key in rankings})
         cases = [EvaluationCase(key, None, references[key], True) for key in rows]
         summary = state_metrics(cases, list(rows.values()))
         cells = [f"{summary[metric]:.1%}" for metric in METRICS]
@@ -131,7 +166,9 @@ def report(pilot: Pilot, folder: Path = RESULTS) -> str:
         add(name, rankings)
     tried = set()
     for file in sorted((folder / "runs").glob("*.jsonl")):
-        runs = read_rows(file)
+        runs = [run for run in read_rows(file) if run["problem_id"] in problems]
+        if not runs:
+            continue
         keys = {run["run_id"] for run in runs}
         judged = [row["decision"] == "accept" for row in decisions if row["run_id"] in keys]
         tried.add(runs[0]["approach"])
@@ -147,8 +184,17 @@ def report(pilot: Pilot, folder: Path = RESULTS) -> str:
     return table(lines) + (f"\n\n{reviewed(decisions, references)}" if decisions else "")
 
 
+def summary(pilot: Pilot, folder: Path = RESULTS) -> str:
+    """Return the comparison on every theorem, then on the held-out ones."""
+    held = held_out(pilot)
+    return (
+        f"{report(pilot, folder)}\n\n"
+        f"On the {len(held)} held-out theorems only:\n\n{report(pilot, folder, held)}"
+    )
+
+
 def main() -> None:
-    print(report(load_pilot(DATA)))
+    print(summary(load_pilot(DATA)))
 
 
 if __name__ == "__main__":
