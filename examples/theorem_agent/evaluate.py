@@ -24,7 +24,7 @@ from examples.math_results_pilot.run_benchmark import (
     MODEL_REVISION,
     CountingClient,
 )
-from examples.theorem_agent.agent import APPROACHES, RESULTS, read_rows
+from examples.theorem_agent.agent import APPROACHES, RESULTS, find, read_rows
 
 RANKS = (1, 5, 10)
 METRICS = tuple(f"{letter}@{k}" for letter in "PR" for k in RANKS)
@@ -162,6 +162,14 @@ def report(pilot: Pilot, folder: Path = RESULTS, theorems: Collection[str] | Non
 
     add("Shared identifiers", overlap)
     add("IDF", idf)
+    # What the strict approaches gain before any model reads anything.
+    add(
+        "IDF, theorem's library only",
+        {
+            key: find(pilot, key, pilot.problems[key]["query"]["formal_statement"], True, 10)
+            for key in problems
+        },
+    )
     for name, rankings in embedding_rankings(pilot).items():
         add(name, rankings)
     tried = set()
