@@ -2,7 +2,7 @@
 
 This example shows AWARE matching formal Lean theorem statements to versioned declarations cited in their proof terms. It uses 50 problems, 882 candidates and 1,679 direct proof-reference labels from Mathlib and PFR.
 
-The example exercises AWARE's retrieval, hybrid ranking, persistent embedding cache and reference-aware evaluation.
+The example exercises AWARE's retrieval, hybrid ranking, persistent embedding cache and reference-aware evaluation. It deliberately uses no LLM, so that anyone can replay the published rankings offline, for free, and get exactly the same ones. Its only model, MiniLM, turns text into vectors and generates no text.
 
 | Path | Contents |
 | --- | --- |
