@@ -32,6 +32,7 @@ def lexical_pipeline(
     method: Method,
     top_k: int,
     record_text: Callable[[object], str] | None = None,
+    include_zero: bool = True,
 ) -> Pipeline:
     """Build a pipeline that ranks texts by the terms they share with a query.
 
@@ -47,6 +48,7 @@ def lexical_pipeline(
             and corrects for the number of terms in each text.
         top_k: Number of candidates to return.
         record_text: Returns the text of a record. By default, the records are texts.
+        include_zero: Keep records that share no term with the query.
 
     Returns:
         The pipeline. Its candidates carry a `similarity` score.
@@ -88,6 +90,8 @@ def lexical_pipeline(
             scores = {}
             for key, doc in index.docs.items():
                 shared = terms & doc
+                if not shared and not include_zero:
+                    continue
                 score = float(len(shared))
                 if shared and method == "idf_cosine":
                     score = index.mass(shared) / math.sqrt(norm * index.masses[key])
