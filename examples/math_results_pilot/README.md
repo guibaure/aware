@@ -2,7 +2,7 @@
 
 This example shows AWARE matching formal Lean theorem statements to versioned declarations cited in their proof terms. It uses 50 problems, 882 candidates and 1,679 direct proof-reference labels from Mathlib and PFR.
 
-The example exercises AWARE's retrieval, hybrid ranking, persistent embedding cache and reference-aware evaluation.
+The example exercises AWARE's retrieval, hybrid ranking, persistent embedding cache and reference-aware evaluation. It deliberately uses no LLM, so that anyone can replay the published rankings offline, for free, and get exactly the same ones. Its only model, MiniLM, turns text into vectors and generates no text.
 
 | Path | Contents |
 | --- | --- |
@@ -43,7 +43,7 @@ These are macro averages: for each problem, divide retrieved annotated reference
 
 The committed `results/embeddings.sqlite3` cache contains the 882 candidate records and 836 unique 384-dimensional document and query vectors. Git LFS stores the database. Run `git lfs pull` to fetch its contents after cloning.
 
-The measured semantic experiment used `sentence-transformers/all-MiniLM-L6-v2` from a local quantised ONNX model. A local HTTP server generated mean-pooled token embeddings and AWARE normalised the vectors. The experiment fused IDF and semantic rankings with reciprocal rank fusion. It did not use an LLM reranker or make external API calls.
+The measured semantic experiment used `sentence-transformers/all-MiniLM-L6-v2` from a local quantised ONNX model. A local HTTP server generated mean-pooled token embeddings and AWARE normalised the vectors. The experiment fused IDF and semantic rankings with reciprocal rank fusion. It did not use an LLM reranker or make external API calls. The [theorem agent](../theorem_agent/README.md) compares an LLM with these rankings.
 
 | Stage | Recall@1 | Recall@10 | Recall@50 |
 | --- | ---: | ---: | ---: |
