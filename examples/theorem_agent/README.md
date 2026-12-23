@@ -2,7 +2,9 @@
 
 An LLM agent searches the 882 declarations of the [Math Results Pilot](../math_results_pilot/README.md) for those that the proofs of its 50 theorems cite. This example measures the agent beside the pilot's rankings, shows why it made each suggestion, and feeds people's decisions back to it.
 
-**No model has run on the 50 theorems yet.** Until you plug one in, a placeholder answers: it searches once and submits the first ten declarations it finds, offline and for free. It lets you try every step. Its suggestions never count as scores.
+**First scores, with `gpt-6-luna`:** choosing from IDF's first 20 declarations, the model raises precision at 10 from 27.4% to 35.0%. Searching by itself, it does not beat IDF yet. [The comparison](#compare-the-approaches) gives the details.
+
+Until you plug a model in, a placeholder answers: it searches once and submits the first ten declarations it finds, offline and for free. It lets you try every step. Its suggestions never count as scores.
 
 ```mermaid
 flowchart LR
@@ -71,22 +73,29 @@ On a graphics card with less than 24 GiB, Ollama gives a model about 4,000 token
 
 ## Compare the approaches
 
-| Approach                                         | Theorems |    P@1 |   P@5 |  P@10 |   R@1 |   R@5 |  R@10 | P@10 against IDF | Accepted |
-| ------------------------------------------------ | -------: | -----: | ----: | ----: | ----: | ----: | ----: | ---------------: | -------: |
-| Shared identifiers                               |       50 |  70.0% | 31.6% | 20.4% | 12.2% | 21.6% | 25.4% |       -7.0 ± 2.9 |          |
-| IDF                                              |       50 |  72.0% | 40.4% | 27.4% | 12.6% | 25.6% | 28.8% |                  |          |
-| Semantic                                         |       50 |  66.0% | 35.6% | 22.4% | 13.0% | 23.0% | 25.3% |       -5.0 ± 3.8 |          |
-| Hybrid                                           |       50 |  66.0% | 38.0% | 27.0% | 12.7% | 25.2% | 30.0% |       -0.4 ± 3.2 |          |
-| LLM choosing from IDF's first 20, not run yet    |        0 |        |       |       |       |       |       |                  |          |
-| LLM agent, not run yet                           |        0 |        |       |       |       |       |       |                  |          |
-| LLM agent with reviewers' decisions, not run yet |        0 |        |       |       |       |       |       |                  |          |
-| *Best possible ranking*                          |       50 | 100.0% | 88.4% | 76.4% | 16.5% | 49.1% | 64.4% |      +49.0 ± 7.8 |          |
+| Approach                                               | Theorems |    P@1 |   P@5 |  P@10 |   R@1 |   R@5 |  R@10 | P@10 against IDF | Accepted |
+| ------------------------------------------------------ | -------: | -----: | ----: | ----: | ----: | ----: | ----: | ---------------: | -------: |
+| Shared identifiers                                     |       50 |  70.0% | 31.6% | 20.4% | 12.2% | 21.6% | 25.4% |       -7.0 ± 2.9 |          |
+| IDF                                                    |       50 |  72.0% | 40.4% | 27.4% | 12.6% | 25.6% | 28.8% |                  |          |
+| Semantic                                               |       50 |  66.0% | 35.6% | 22.4% | 13.0% | 23.0% | 25.3% |       -5.0 ± 3.8 |          |
+| Hybrid                                                 |       50 |  66.0% | 38.0% | 27.0% | 12.7% | 25.2% | 30.0% |       -0.4 ± 3.2 |          |
+| LLM agent, gpt-6-luna, c00cb4fd                        |       50 |  60.0% | 35.6% | 24.2% |  9.8% | 20.9% | 23.4% |       -3.2 ± 5.6 |          |
+| LLM choosing from IDF's first 20, gpt-6-luna, dd07163c |       50 |  92.0% | 53.2% | 35.0% | 15.1% | 31.7% | 35.1% |       +7.6 ± 2.9 |          |
+| LLM agent with reviewers' decisions, not run yet       |        0 |        |       |       |       |       |       |                  |          |
+| *Best possible ranking*                                |       50 | 100.0% | 88.4% | 76.4% | 16.5% | 49.1% | 64.4% |      +49.0 ± 7.8 |          |
 
 P@K is the share of the first K suggestions that the known proof cites. R@K is the share of the cited declarations found among the first K. Both are averages over the theorems. The next column gives the difference with IDF on the same theorems, in points, with its 95% margin. When the margin exceeds the difference, the theorems cannot tell the two approaches apart. Below 20 theorems, the column says `too few`. The last one counts what the reviewers accepted.
 
-The first LLM row reads IDF's first 20 declarations and picks ten. It shows what a model adds without searching. The agent searches the catalogue itself, in at most ten replies.
+The LLM that chooses reads IDF's first 20 declarations and picks ten. It shows what a model adds without searching. The agent searches the catalogue itself, in at most ten replies.
 
 Each model, set of instructions and set of decisions gets a row of its own, so a score always names what produced it. The semantic and hybrid rows need `git lfs pull`.
+
+Both LLM scores come from `gpt-6-luna` on 23 December 2026: 416 requests, for $0.52 at most.
+
+- **Choosing helps, and is close to its limit.** Precision at 10 rises on 24 theorems and falls on none. A perfect choice among the same 20 declarations would give 37.0%; among IDF's first 50, it would give 50.0%.
+- **Searching does not beat IDF yet.** On 11 theorems the agent never searched: it submitted names from memory, such as `Cubic.roots`, instead of ids of the catalogue, and scored 0. Counting those names would not save it, because the proofs cite only 9 of the 92. On the other 39 theorems it reaches 31.0% against 28.7% for IDF, a difference within the margin (+2.3 ± 5.7).
+
+`evaluate` also lists a trial of `gpt-4o-mini` on three theorems, too few to compare.
 
 ## See the errors
 
