@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
@@ -75,7 +75,8 @@ class ModelAPI:
             )
             response = conn.getresponse()
             if response.status != 200:
-                raise RuntimeError(f"Model endpoint returned HTTP {response.status}")
+                detail = response.read(500).decode(errors="replace").strip()
+                raise RuntimeError(f"Model endpoint returned HTTP {response.status}: {detail}")
             data = json.loads(response.read())
             if not isinstance(data, dict):
                 raise ValueError("Expected JSON object")
@@ -102,6 +103,24 @@ class ModelAPI:
         if [row["index"] for row in ordered] != list(range(len(texts))):
             raise ValueError("Incomplete embedding response")
         return [row["embedding"] for row in ordered]
+
+    def chat(
+        self, model: str, messages: Sequence[Mapping[str, object]], **options: object
+    ) -> dict[str, Any]:
+        """Send a conversation to a chat model.
+
+        Args:
+            model: Name of the chat model.
+            messages: The conversation, oldest message first.
+            **options: Other fields of the request, such as `max_completion_tokens`.
+
+        Returns:
+            The response of the server. The reply is in `choices[0].message`.
+
+        Raises:
+            RuntimeError: If the server returns another status than HTTP 200.
+        """
+        return self._post("chat/completions", {"model": model, "messages": messages, **options})
 
     def reranker(
         self,

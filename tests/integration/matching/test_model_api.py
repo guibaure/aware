@@ -80,6 +80,18 @@ def test_stop_on_failure(endpoint, model, stage, n):
     assert stage in result.error and len(calls) == n
 
 
+def test_chat(endpoint):
+    client, calls = endpoint
+    messages = [{"role": "user", "content": "Order these."}]
+    response = client.chat("rank", messages, max_completion_tokens=100)
+    assert response["choices"][0]["message"]["content"] == '{"order": [1, 0]}'
+    sent = {"model": "rank", "messages": messages, "max_completion_tokens": 100}
+    assert calls == [("/v1/chat/completions", "Bearer dummy", sent)]
+    with pytest.raises(RuntimeError, match=r"(?s)HTTP 429: .*Too Many Requests") as error:
+        client.chat("error", messages)
+    assert "dummy" not in str(error.value)
+
+
 @pytest.mark.parametrize("vectors", [[], [[1], [1, 2]], [[0], [1]], [[1], [float("inf")]]])
 def test_bad_vectors(vectors):
     flow = MatchingWorkflow(
