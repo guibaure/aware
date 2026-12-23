@@ -43,6 +43,11 @@ All notable changes are recorded here. The format follows
 - Theorem agent example: an LLM agent on the maths pilot, with a model named in a `.env` file,
   a comparison of precision and recall, a page to review its suggestions, and examples drawn
   from the reviews.
+- Generic matching entry points for word search, stage composition and ranked IDs, with a
+  record index helper that reports duplicate identifiers.
+- Separate embedding and chat providers, a bounded reranking stage and reusable vector search.
+- Shared ranking results, precision and recall aggregation, and retrieval ceilings.
+- Matching quick-start guide for application records, model stages and evaluation.
 
 ### Changed
 
