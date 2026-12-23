@@ -2,7 +2,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from aware.evaluation import recall_at_k
+from aware.evaluation import precision_at_k, recall_at_k
 from aware.matching import (
     Candidate,
     CandidateBatch,
@@ -136,6 +136,17 @@ def test_recall():
     for ids, k in [(["a", "a"], 1), ([], 0), ([], True)]:
         with pytest.raises(ValueError):
             recall_at_k(ids, set(), k)
+
+
+def test_precision():
+    for k, expected in [(1, 1), (2, 0.5), (3, 2 / 3), (10, 0.2)]:
+        assert precision_at_k(["a", "x", "b"], {"a", "b", "c"}, k) == expected
+    assert precision_at_k([], {"a"}, 1) == 0
+    assert precision_at_k(["a"], set(), 1) == 0
+    assert precision_at_k(["a"], None, 1) is None
+    for ids, k in [(["a", "a"], 1), ("ab", 1), ([" "], 1), ([], 0), ([], True)]:
+        with pytest.raises(ValueError):
+            precision_at_k(ids, set(), k)
 
 
 def test_long_chain_with_empty_start():
