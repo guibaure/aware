@@ -35,6 +35,8 @@ The metric measures retrieval of direct theorem or axiom references in the suppl
 
 The full corpus, ranking methods, exact baseline results and embedding-cache experiment are in the [Math Results Pilot](../examples/math_results_pilot/README.md).
 
+A score does not say why a suggestion is wrong. The [theorem agent](../examples/theorem_agent/README.md) adds what is missing for an LLM: it compares the approaches on precision and recall with a margin, shows each suggestion with the model's reason, its quotes and the result of rule checks, and gives the reviewers' decisions back to the agent as examples.
+
 ## Keep reports reproducible
 
 Record the dataset version and hashes, candidate exclusions, query representation, method and parameters, evaluation scope and ranking digests. For vector search, also record the provider, model ID, model revision, embedding dimensions and whether the cache was cold or warm. Apply eligibility constraints before retrieval so excluded records cannot affect corpus statistics or appear in results.
