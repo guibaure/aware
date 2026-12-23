@@ -42,17 +42,26 @@ from aware.matching import reciprocal_rank_fusion
 
 embedder = ModelAPI(os.environ["EMBEDDING_BASE_URL"], os.environ.get("EMBEDDING_API_KEY", ""))
 ranker = ModelAPI(os.environ["CHAT_BASE_URL"], os.environ.get("CHAT_API_KEY", ""))
+
+
+def description(row):
+    return row["description"]
+
+
 flow = (
     MatchingWorkflow.lexical(
-        record_text=lambda row: row["description"],
+        record_text=description,
         query_text=lambda request: request["text"],
         eligible=lambda request, key, item: item["language"] == request["language"],
     )
-    .then("semantic", embedder.semantic("embedding-model", top_k=20))
+    .then("semantic", embedder.semantic("embedding-model", top_k=20, record_text=description))
     .then("hybrid", reciprocal_rank_fusion("initial", "semantic"))
-    .then("model", ranker.reranker("chat-model", limit=10))
+    .then("model", ranker.reranker("chat-model", limit=10, record_text=description))
 )
 ```
+
+Later stages receive the text of the query, but whole records. Pass `record_text` to
+each model stage to choose the text that its provider receives.
 
 The embedding provider and chat provider can differ. Embeddings use the SQLite
 cache by default. Change the model revision when its weights or preprocessing
