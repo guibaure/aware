@@ -97,6 +97,14 @@
 *.DS_Store
 __pycache__/
 
+# Keys and other local settings
+.env
+.env.*
+!.env.example
+
+# What the placeholder of the agent example suggests, to try its review page
+/examples/theorem_agent/results/placeholder/
+
 # Python environments, tool caches, and build output
 .venv/
 .mypy_cache/

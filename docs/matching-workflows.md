@@ -193,7 +193,8 @@ result = flow.run(
 
 For another provider, use `semantic_stage(embed, top_k=5)` with a callable
 returning one vector per input text in order, or use `client.reranker(model)`
-independently in any workflow.
+independently in any workflow. `client.chat(model, messages)` sends a conversation of
+your own, as the [theorem agent](../examples/theorem_agent/README.md) does.
 
 ## Persisting records and document embeddings
 

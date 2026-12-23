@@ -1,4 +1,5 @@
 import json
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
@@ -78,6 +79,33 @@ def test_stop_on_failure(endpoint, model, stage, n):
     result = flow.run({"a": "bike", "b": "cycle"}, "bike")
     assert result.outcome == PipelineOutcome.EXECUTION_FAILED
     assert stage in result.error and len(calls) == n
+
+
+def test_chat(endpoint):
+    client, calls = endpoint
+    messages = [{"role": "user", "content": "Order these."}]
+    response = client.chat("rank", messages, max_completion_tokens=100)
+    assert response["choices"][0]["message"]["content"] == '{"order": [1, 0]}'
+    sent = {"model": "rank", "messages": messages, "max_completion_tokens": 100}
+    assert calls == [("/v1/chat/completions", "Bearer dummy", sent)]
+    with pytest.raises(RuntimeError, match=r"(?s)HTTP 429: .*Too Many Requests") as error:
+        client.chat("error", messages)
+    assert "dummy" not in str(error.value)
+
+
+def test_a_long_error_page_is_closed(endpoint, monkeypatch):
+    client, _ = endpoint
+    monkeypatch.setattr(BaseHTTPRequestHandler, "error_message_format", "Slow down. " * 100)
+    getresponse, responses = HTTPConnection.getresponse, []
+
+    def recorded(connection):
+        responses.append(getresponse(connection))
+        return responses[-1]
+
+    monkeypatch.setattr(HTTPConnection, "getresponse", recorded)
+    with pytest.raises(RuntimeError, match="HTTP 429: Slow down"):
+        client.chat("error", [])
+    assert responses[0].isclosed()
 
 
 @pytest.mark.parametrize("vectors", [[], [[1], [1, 2]], [[0], [1]], [[1], [float("inf")]]])

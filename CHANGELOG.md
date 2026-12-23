@@ -37,6 +37,12 @@ All notable changes are recorded here. The format follows
 - Retry of a run that failed or used its step budget, from its last checkpoint.
 - Lexical, semantic and hybrid search over records of any type, with functions that return
   the text of a query and of a record, and eligibility rules in `model_workflow`.
+- `precision_at_k`, next to `recall_at_k`.
+- `ModelAPI.chat`, which sends a conversation to a chat model. An error of the model server
+  now carries the start of its message.
+- Theorem agent example: an LLM agent on the maths pilot, with a model named in a `.env` file,
+  a comparison of precision and recall, a page to review its suggestions, and examples drawn
+  from the reviews.
 
 ### Changed
 
@@ -50,3 +56,4 @@ All notable changes are recorded here. The format follows
 ### Fixed
 
 - The SQLite stores and `SQLiteCatalogue` close every connection after use.
+- `ModelAPI` closes its connection when the model server returns an error.

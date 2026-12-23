@@ -281,8 +281,7 @@ def identifier_set_comparison(pairs: Sequence[CasePair]) -> dict[str, object]:
     }
 
 
-def recall_at_k(ranked: Sequence[str], reference: AbstractSet[str] | None, k: int) -> float | None:
-    """Fraction of reference IDs found in the first k positions, if defined."""
+def _check_ranking(ranked: Sequence[str], reference: AbstractSet[str] | None, k: int) -> None:
     if type(k) is not int or k < 1:
         raise ValueError("k must be a positive integer")
     if (
@@ -293,4 +292,20 @@ def recall_at_k(ranked: Sequence[str], reference: AbstractSet[str] | None, k: in
         raise ValueError("Expected distinct ranked IDs and a reference set")
     if any(not isinstance(x, str) or not x.strip() for x in (*ranked, *(reference or ()))):
         raise ValueError("Invalid identifier")
+
+
+def precision_at_k(
+    ranked: Sequence[str], reference: AbstractSet[str] | None, k: int
+) -> float | None:
+    """Fraction of the first k positions that hold a reference ID, if the reference is known.
+
+    An empty position counts as wrong, so a ranking shorter than k cannot reach 1.
+    """
+    _check_ranking(ranked, reference, k)
+    return None if reference is None else len(set(ranked[:k]) & reference) / k
+
+
+def recall_at_k(ranked: Sequence[str], reference: AbstractSet[str] | None, k: int) -> float | None:
+    """Fraction of reference IDs found in the first k positions, if defined."""
+    _check_ranking(ranked, reference, k)
     return len(set(ranked[:k]) & reference) / len(reference) if reference else None
