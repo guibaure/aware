@@ -41,7 +41,8 @@ All notable changes are recorded here. The format follows
 - `ModelAPI.chat`, which sends a conversation to a chat model. An error of the model server
   now carries the start of its message.
 - Theorem agent example: an LLM agent on the maths pilot, with a model named in a `.env` file,
-  a comparison of precision and recall, a page to review its suggestions, and examples drawn
+  a comparison of precision and recall, theorems held out from the tuning,
+  a page to review its suggestions, and examples drawn
   from the reviews.
 
 ### Changed
