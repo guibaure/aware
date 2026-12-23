@@ -56,3 +56,4 @@ All notable changes are recorded here. The format follows
 ### Fixed
 
 - The SQLite stores and `SQLiteCatalogue` close every connection after use.
+- `ModelAPI` closes its connection when the model server returns an error.

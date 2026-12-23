@@ -73,11 +73,11 @@ class ModelAPI:
             conn.request(
                 "POST", url.path.rstrip("/") + "/" + path, json.dumps(payload).encode(), headers
             )
-            response = conn.getresponse()
-            if response.status != 200:
-                detail = response.read(500).decode(errors="replace").strip()
-                raise RuntimeError(f"Model endpoint returned HTTP {response.status}: {detail}")
-            data = json.loads(response.read())
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    detail = response.read(500).decode(errors="replace").strip()
+                    raise RuntimeError(f"Model endpoint returned HTTP {response.status}: {detail}")
+                data = json.loads(response.read())
             if not isinstance(data, dict):
                 raise ValueError("Expected JSON object")
             return data
