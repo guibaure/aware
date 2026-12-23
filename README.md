@@ -152,6 +152,7 @@ The complete [testing, benchmarking and evaluation guide](docs/testing-and-evalu
 - [Architecture](docs/architecture.md)
 - [Testing, benchmarking and evaluation](docs/testing-and-evaluation.md)
 - [Matching workflows](docs/matching-workflows.md)
+- [Matching quick start](docs/matching-quickstart.md)
 - [Contributing](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md)
 - [Security policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)
