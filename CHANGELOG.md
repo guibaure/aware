@@ -57,6 +57,10 @@ All notable changes are recorded here. The format follows
 - The model adapter is imported from `aware.matching.model_api`.
 - The examples run from a clone of the repository, with `python -m examples.<name>`. The
   package no longer includes them.
+- `ModelAPI.reranker` refuses a query or a record that is not text, unless `query_text` or
+  `record_text` says what to send. It used to send the whole value.
+- `model_workflow` refuses a query that is not text, unless `query_text` returns its text. It
+  used to convert the query with `str`.
 
 ### Fixed
 
