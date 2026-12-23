@@ -20,10 +20,11 @@ from examples.theorem_agent.agent import (
     make_runner,
     read_rows,
 )
-from examples.theorem_agent.evaluate import report
+from examples.theorem_agent.evaluate import held_out, summary
 from examples.theorem_agent.model import PLACEHOLDER, connect, settings
 
 PAUSES = (5, 20, 60)
+DEFAULT = ("rerank-50", "strict-agent")
 
 
 def advance(runner: WorkflowRunner[State], run_id: str, state: State) -> RunResult[State]:
@@ -53,7 +54,9 @@ def run_series(
     rows = read_rows(file)
     done = {row["problem_id"] for row in rows}
     print(f"{APPROACHES[series.approach]}, {series.model}: {file}")
-    for problem_id in list(pilot.problems)[:limit]:
+    # The held-out theorems come last, so that a trial on the first ones leaves them alone.
+    held = held_out(pilot)
+    for problem_id in sorted(pilot.problems, key=lambda key: key in held)[:limit]:
         if problem_id in done:
             continue
         state = series.start_state(pilot, problem_id)
@@ -89,7 +92,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     names = ", ".join(APPROACHES)
     parser.add_argument(
-        "approaches", nargs="*", metavar="approach", help=f"among {names}; default: rerank agent"
+        "approaches",
+        nargs="*",
+        metavar="approach",
+        help=f"among {names}; default: {' '.join(DEFAULT)}",
     )
     parser.add_argument(
         "--limit", type=int, help="run the first theorems only, to try a model at a low cost"
@@ -107,7 +113,7 @@ def main() -> None:
     pilot = load_pilot(DATA)
     runner = make_runner(folder, agent_tools(pilot, model, name))
     try:
-        for approach in args.approaches or ("rerank", "agent"):
+        for approach in args.approaches or DEFAULT:
             decisions: tuple[Row, ...] = ()
             if approach == "agent-with-decisions":
                 decisions = tuple(read_rows(folder / "decisions.jsonl"))
@@ -122,7 +128,7 @@ def main() -> None:
             "\nreview page. To plug a model in, copy .env.example to .env and fill it in."
         )
     else:
-        print("\n" + report(pilot, folder))
+        print("\n" + summary(pilot, folder))
 
 
 if __name__ == "__main__":

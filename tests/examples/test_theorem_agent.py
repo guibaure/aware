@@ -1,8 +1,10 @@
+import hashlib
 import json
 import re
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -12,19 +14,22 @@ from urllib.parse import urlencode
 import pytest
 
 from aware.matching.model_api import ModelAPI
-from examples.math_results_pilot.pilot import DATA, load_pilot
+from examples.math_results_pilot.pilot import DATA, load_pilot, symbols
 from examples.theorem_agent import run
 from examples.theorem_agent.agent import (
+    FIRST_VERSIONS,
     REPLIES,
+    RESULTS,
     Series,
     agent_tools,
     append_rows,
+    find,
     make_runner,
     parse_call,
     read_rows,
     reviewed_examples,
 )
-from examples.theorem_agent.evaluate import report
+from examples.theorem_agent.evaluate import ENOUGH, HELD_OUT, held_out, report, summary
 from examples.theorem_agent.model import SETTINGS, Placeholder, connect, settings
 from examples.theorem_agent.review import Reviews, address, make_server
 
@@ -208,6 +213,77 @@ def test_checks_show_what_is_wrong(pilot, tmp_path):
     assert not hidden["candidate"]
 
 
+def test_a_strict_agent_submits_only_what_it_was_shown(pilot, tmp_path):
+    theorem = pilot.problems["math-045"]["query"]["formal_statement"]
+    first, second = find(pilot, "math-045", theorem, strict=True)[:2]
+    remembered = suggestion("Nat.Prime.two_le")
+    model = Scripted(
+        {"submit": [remembered]},
+        {"read": [first]},
+        {"search": theorem},
+        {"submit": [suggestion(first), remembered]},
+        {"read": [first]},
+        {"submit": [suggestion(second), suggestion(first)]},
+    )
+    result = start(pilot, tmp_path, model, "math-045", Series("strict-agent", "m"))
+    too_early, unread, found, refused, read = answers(result)
+    assert too_early["refused"] == refused["refused"] == ["Nat.Prime.two_le"]
+    assert "error" in unread
+    assert [hit["id"] for hit in found["results"]][:2] == [first, second]
+    assert [hit["id"] for hit in read["results"]] == [first]
+    assert [s["id"] for s in result.state["suggestions"]] == [second, first]
+
+
+def test_the_last_reply_keeps_the_ids_that_were_shown(pilot, tmp_path):
+    theorem = pilot.problems["math-045"]["query"]["formal_statement"]
+    first = find(pilot, "math-045", theorem, strict=True)[0]
+    submit = {"submit": [suggestion("Nat.Prime.two_le"), suggestion(first)]}
+    model = Scripted({"search": theorem}, *["No idea."] * (REPLIES - 2), submit)
+    result = start(pilot, tmp_path, model, "math-045", Series("strict-agent", "m"))
+    assert len(model.seen) == REPLIES
+    assert [s["id"] for s in result.state["suggestions"]] == [first]
+
+
+@pytest.mark.parametrize("approach", ["strict-agent", "agent-with-decisions"])
+@pytest.mark.parametrize("problem", ["math-001", "math-045"])
+def test_a_strict_agent_searches_one_library(pilot, tmp_path, approach, problem):
+    row = pilot.problems[problem]
+    words = {True: set(), False: set()}
+    for result in pilot.results.values():
+        words[result["source_id"] == row["source_id"]] |= symbols(result["formal_type"])
+    elsewhere = min(words[False] - words[True])
+    text = f"{row['query']['formal_statement']} {elsewhere}"
+    submit = {"submit": [suggestion(find(pilot, problem, text, strict=True)[0])]}
+    model = Scripted({"search": text}, submit)
+    result = start(pilot, tmp_path, model, problem, Series(approach, "m"))
+    (found,) = answers(result)
+    ids = {hit["id"] for hit in found["results"]}
+    assert len(ids) == 20 and not ids & set(row["candidate_exclusions"])
+    assert {pilot.results[i]["source_id"] for i in ids} == {row["source_id"]}
+    assert elsewhere in found["not_in_the_catalogue"]
+    assert len(result.state["suggestions"]) == 1
+
+
+def test_rerank_50_chooses_among_fifty_declarations_of_one_library(pilot, tmp_path):
+    series = Series("rerank-50", "m")
+    system, user = series.start_state(pilot, "math-001")["messages"]
+    ids = [row["id"] for row in json.loads(user["content"])["candidates"]]
+    assert len(ids) == 50 and "gives 50 candidates" in system["content"]
+    source = pilot.problems["math-001"]["source_id"]
+    assert {pilot.results[i]["source_id"] for i in ids} == {source}
+    model = Scripted({"submit": [suggestion("a")]}, {"submit": [suggestion(ids[-1])]})
+    result = start(pilot, tmp_path, model, series=series)
+    assert [s["id"] for s in result.state["suggestions"]] == [ids[-1]]
+
+
+def test_the_first_versions_still_match_their_published_runs():
+    published = [read_rows(file)[0] for file in (RESULTS / "runs").glob("*.jsonl")]
+    first = [row for row in published if row["approach"] in FIRST_VERSIONS]
+    assert {row["approach"] for row in first} == set(FIRST_VERSIONS)
+    for row in first:
+        assert Series(row["approach"], row["model"]).version == row["version"]
+
+
 def test_parse_call_needs_exactly_one_call():
     assert parse_call('{F : Type} {} {"read": ["a"]}', ["read"]) == {"tool": "read", "value": ["a"]}
     for text in ("", '{"read": 1, "search": 2}', '{"search": "x"}', '{"read": 1} {"read": 2}', "{"):
@@ -298,6 +374,54 @@ def test_report(pilot, tmp_path):
     assert cells["LLM agent, m, v"][7] == "too few"
     assert "LLM choosing from IDF's first 20, not run yet" in cells
     assert "accepted 2 (1 not cited by the known proof) and rejected 1 (1 cited by it)" in text
+
+
+def test_held_out_families_were_drawn_without_looking_at_the_scores(pilot):
+    families = {row["family_id"] for row in pilot.problems.values()}
+    seen = {pilot.problems[key]["family_id"] for key in ("math-001", "math-002", "math-003")}
+    draw = sorted(
+        families - seen - {"pfr-project"}, key=lambda name: hashlib.sha256(name.encode()).digest()
+    )
+    held = held_out(pilot)
+    assert set(draw[: len(HELD_OUT)]) == HELD_OUT
+    last = sum(row["family_id"] == draw[len(HELD_OUT) - 1] for row in pilot.problems.values())
+    assert len(held) - last < ENOUGH <= len(held)
+
+
+def test_a_trial_leaves_the_held_out_theorems_alone(pilot, tmp_path):
+    held = held_out(pilot)[0]
+    two = replace(pilot, problems={key: pilot.problems[key] for key in (held, "math-001")})
+    series = Series("rerank", "placeholder")
+    runner = make_runner(tmp_path, agent_tools(two, Placeholder(), "placeholder"))
+    file = tmp_path / "runs" / f"{series.label}.jsonl"
+    run.run_series(two, series, 1, runner, tmp_path)
+    assert [row["problem_id"] for row in read_rows(file)] == ["math-001"]
+    run.run_series(two, series, None, runner, tmp_path)
+    assert [row["problem_id"] for row in read_rows(file)] == ["math-001", held]
+
+
+def test_the_held_out_theorems_get_a_comparison_of_their_own(pilot, tmp_path):
+    held = held_out(pilot)
+    row = {"approach": "agent", "model": "m", "version": "v", "suggestions": []}
+    keys = ("math-001", held[0])
+    append_rows(
+        tmp_path / "runs" / "x.jsonl", [{**row, "problem_id": k, "run_id": f"x:{k}"} for k in keys]
+    )
+    append_rows(tmp_path / "decisions.jsonl", [decide(key, "a") for key in keys])
+    text = report(pilot, tmp_path, held)
+    theorems = {
+        line[0]: line[1]
+        for line in (re.split(r"\s*\|\s*", row.strip("| ")) for row in text.splitlines()[:-2])
+    }
+    assert theorems["IDF"] == theorems["*Best possible ranking*"] == "21"
+    assert theorems["LLM agent, m, v"] == "1"
+    assert "Reviewers judged 1 suggestions" in text
+    assert summary(pilot, tmp_path).endswith(f"held-out theorems only:\n\n{text}")
+
+
+def test_the_comparison_shows_what_one_library_brings_without_a_model(pilot, tmp_path):
+    (row,) = (line for line in report(pilot, tmp_path).splitlines() if "library only" in line)
+    assert re.split(r"\s*\|\s*", row.strip("| "))[1:5] == ["50", "72.0%", "41.6%", "28.8%"]
 
 
 @pytest.fixture
@@ -400,6 +524,12 @@ def test_run_without_a_model(command, tmp_path, capsys):
         with pytest.raises(SystemExit):
             command(*args)
         assert message in capsys.readouterr().err
+
+
+def test_the_strict_approaches_run_by_default(command, tmp_path):
+    command("--limit", "1")
+    files = (tmp_path / "placeholder/runs").iterdir()
+    assert {read_rows(file)[0]["approach"] for file in files} == {"rerank-50", "strict-agent"}
 
 
 def test_run_with_a_model_named_in_the_file(command, tmp_path):
