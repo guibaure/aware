@@ -37,6 +37,7 @@ All notable changes are recorded here. The format follows
 - Retry of a run that failed or used its step budget, from its last checkpoint.
 - Lexical, semantic and hybrid search over records of any type, with functions that return
   the text of a query and of a record, and eligibility rules in `model_workflow`.
+- `precision_at_k`, next to `recall_at_k`.
 
 ### Changed
 
