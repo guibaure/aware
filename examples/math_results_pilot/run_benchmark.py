@@ -6,11 +6,11 @@ import argparse
 import hashlib
 import json
 import sqlite3
-import statistics
 import time
 from contextlib import closing
 from pathlib import Path
 
+from aware.evaluation import ranking_metrics
 from aware.matching.catalogue import SQLiteCatalogue
 from aware.matching.contracts import PipelineOutcome
 from aware.matching.model_api import ModelAPI, model_workflow
@@ -50,6 +50,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
+    if args.offline and not args.database.is_file():
+        parser.error("Offline mode requires an existing embedding cache")
     if args.database.is_file():
         with args.database.open("rb") as file:
             if file.read(8) == b"version ":
@@ -59,7 +61,7 @@ def main() -> None:
     store = SQLiteCatalogue(args.database)
     expected_documents = {key: row["formal_type"] for key, row in pilot.results.items()}
     documents = store.documents()
-    if not documents:
+    if not documents and not args.offline:
         store.upsert(
             expected_documents,
             metadata={
@@ -67,9 +69,8 @@ def main() -> None:
                 for key, row in pilot.results.items()
             },
         )
-    elif documents != expected_documents:
-        raise ValueError("SQLite catalogue does not match the dataset")
-    if store.documents() != expected_documents:
+        documents = store.documents()
+    if documents != expected_documents:
         raise ValueError("SQLite catalogue does not match the dataset")
 
     client = CountingClient(args.endpoint, args.offline)
@@ -109,16 +110,11 @@ def main() -> None:
     if any(len(rows) != len(pilot.problems) for rows in stage_rankings.values()):
         raise ValueError("One or more stages did not rank every problem")
     references = pilot.references()
-    recalls = {
-        stage: {
-            f"recall@{k}": statistics.mean(
-                len(references[key].intersection(ranking[:k])) / len(references[key])
-                for key, ranking in rankings.items()
-            )
-            for k in (1, 10, 50)
-        }
-        for stage, rankings in stage_rankings.items()
-    }
+    cutoffs = (1, 10, 50)
+    recalls = {}
+    for stage, rankings in stage_rankings.items():
+        metrics = ranking_metrics(rankings, references, cutoffs=cutoffs)
+        recalls[stage] = {f"recall@{k}": metrics[f"R@{k}"] for k in cutoffs}
     space = json.dumps([args.endpoint.rstrip("/"), MODEL_ID, MODEL_REVISION, "unit-f64-v1"])
     with closing(sqlite3.connect(store.path)) as connection:
         cache_entries = connection.execute(
