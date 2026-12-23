@@ -133,9 +133,11 @@ These commands give the following results. Recall@K is the share of the cited de
 
 No ranking can reach 100%, because a proof can cite more than K declarations: 12 theorems cite more than 50. On a machine with two CPUs, the hybrid run took 35.8 seconds when it had to embed the 836 texts, and 3.1 seconds with the cached embeddings. The [report](examples/math_results_pilot/results/performance.json) records the method, the model, the timings and a digest of each ranking.
 
+None of these rankings uses an LLM. The [theorem agent](examples/theorem_agent/README.md) puts one beside them: name a model in a `.env` file, compare its precision and recall with those above, and review each suggestion with its reason, its evidence and rule checks. No model has run on the 50 theorems yet.
+
 ## Examples
 
-The [examples folder](examples/README.md) holds three more: a document review with simulated approval, a hybrid search and a casting benchmark.
+The [examples folder](examples/README.md) also holds a document review with simulated approval, a hybrid search and a casting benchmark.
 
 ## Evaluation and benchmarking
 
