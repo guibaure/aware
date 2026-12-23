@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TypeVar, cast
 
@@ -408,17 +408,27 @@ def reciprocal_rank_fusion(*sources: str, offset: int = 60) -> MatchStage:
     return fuse
 
 
-def rerank_stage(order: Callable[[MatchContext], Sequence[str]]) -> MatchStage:
+def rerank_stage(
+    order: Callable[[MatchContext], Sequence[str]], *, limit: int | None = None
+) -> MatchStage:
     """Validate a local or remote ranking before accepting it.
 
     Args:
         order: Returns the identifiers of the current candidates, best first. It must list
             each of them once.
+        limit: Reorder only the first few candidates. The rest keep their positions.
+            This limits current, not the eligible catalogue or earlier stage outputs.
     """
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("Expected a positive reranking limit")
 
     def rerank(ctx: MatchContext) -> CandidateBatch:
         if not ctx.current.candidates:
             return ctx.current
+        head = ctx.current.candidates[:limit]
+        tail = ctx.current.candidates[len(head) :]
+        if tail:
+            ctx = replace(ctx, current=replace(ctx.current, candidates=head))
         keys = order(ctx)
         if isinstance(keys, (str, bytes)):
             raise ValueError("Expected an ordered sequence of IDs")
@@ -426,6 +436,6 @@ def rerank_stage(order: Callable[[MatchContext], Sequence[str]]) -> MatchStage:
         items = {c.catalogue_id: c for c in ctx.current.candidates}
         if len(ids) != len(items) or set(ids) != items.keys():
             raise ValueError("Expected a permutation of the current candidates")
-        return CandidateBatch(tuple(items[k] for k in ids), ctx.current.source_provenance)
+        return CandidateBatch(tuple(items[k] for k in ids) + tail, ctx.current.source_provenance)
 
     return rerank
