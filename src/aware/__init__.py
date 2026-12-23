@@ -12,6 +12,8 @@ from aware.contracts import (
     WorkflowDefinition,
     WorkflowTool,
 )
+from aware.matching import MatchingWorkflow, index_records
+from aware.matching.model_api import ModelAPI, model_workflow
 from aware.policies import ActionPolicy
 from aware.runtime import WorkflowRunner
 from aware.storage import (
@@ -35,6 +37,8 @@ __all__ = [
     "CampaignRecord",
     "CaseReservation",
     "JsonCodec",
+    "MatchingWorkflow",
+    "ModelAPI",
     "RunEvent",
     "RunRecord",
     "RunResult",
@@ -47,4 +51,6 @@ __all__ = [
     "WorkflowDefinition",
     "WorkflowRunner",
     "WorkflowTool",
+    "index_records",
+    "model_workflow",
 ]
