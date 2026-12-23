@@ -256,3 +256,56 @@ def test_initial_pipeline_already_reads_the_query(endpoint, name):
     )
     with pytest.raises(ValueError, match="initial pipeline"):
         model_workflow(client, embedding_model="embed", initial=initial, **{name: str})
+
+
+def test_local_embeddings_and_a_bounded_independent_chat_provider(endpoint):
+    client, calls = endpoint
+    chat = ModelAPI(client.base_url, "chat-only")
+    records = {"a": "bike", "b": "bike repair", "c": "bike parts", "d": "hidden"}
+    flow = model_workflow(
+        client,
+        embedding_model="embed",
+        ranking_client=chat,
+        ranking_model="rank",
+        rerank_limit=2,
+        pool_size=3,
+    )
+    for _ in range(2):
+        result = flow.run(records, "bike", excluded=["d"])
+        stages = {s.path: s.candidate_ids for s in result.stage_snapshots}
+        first, second, third = stages["retrieval.hybrid"]
+        assert result.candidates.identities == (second, first, third)
+        prompt = json.loads(calls[-1][2]["messages"][1]["content"])
+        assert prompt["documents"] == [records[first], records[second]]
+    assert [auth for path, auth, body in calls] == [
+        "Bearer dummy",
+        "Bearer chat-only",
+        "Bearer chat-only",
+    ]
+    assert "hidden" not in str(calls)
+
+
+def test_semantic_stage_reuses_the_default_cache_across_workflows(endpoint):
+    client, calls = endpoint
+    flow = MatchingWorkflow.lexical().then("vectors", client.semantic("embed"))
+    records = {"a": "bike", "b": "soup"}
+    assert flow.search(records, "ride") == ("a", "b")
+    assert model_workflow(client, embedding_model="embed").search(records, "ride")
+    assert len(calls) == 1
+
+
+def test_reject_incomplete_ranking_settings(endpoint):
+    client, calls = endpoint
+    with pytest.raises(ValueError, match="ranking_model"):
+        model_workflow(client, embedding_model="embed", rerank_limit=1)
+    with pytest.raises(ValueError, match="limit"):
+        client.reranker("rank", limit=0)
+    assert not calls
+
+
+def test_error_details_redact_the_api_key(endpoint, monkeypatch):
+    client, _ = endpoint
+    monkeypatch.setattr(BaseHTTPRequestHandler, "error_message_format", "Unauthorised dummy")
+    with pytest.raises(RuntimeError, match="HTTP 429") as error:
+        client.chat("error", [])
+    assert "dummy" not in str(error.value)
