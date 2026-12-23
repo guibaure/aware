@@ -9,8 +9,7 @@ from pathlib import Path
 from aware.evaluation import (
     EvaluationCase,
     EvaluationResult,
-    precision_at_k,
-    recall_at_k,
+    ranking_result,
     state_metrics,
 )
 from aware.matching import PipelineOutcome
@@ -62,15 +61,10 @@ def embedding_rankings(pilot: Pilot) -> dict[str, Rankings]:
 
 
 def score(references: Mapping[str, set[str]], rankings: Rankings) -> dict[str, EvaluationResult]:
-    rows = {}
-    for key, ids in rankings.items():
-        measures = {f"P@{k}": precision_at_k(ids, references[key], k) for k in RANKS}
-        measures |= {f"R@{k}": recall_at_k(ids, references[key], k) for k in RANKS}
-        metrics = {name: value for name, value in measures.items() if value is not None}
-        rows[key] = EvaluationResult(
-            key, "completed" if ids else "empty", list(ids), metrics=metrics
-        )
-    return rows
+    return {
+        key: ranking_result(key, ids, references[key], cutoffs=RANKS)
+        for key, ids in rankings.items()
+    }
 
 
 def gap(rows: Mapping[str, EvaluationResult], baseline: Mapping[str, EvaluationResult]) -> str:

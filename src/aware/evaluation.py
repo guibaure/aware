@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -178,7 +179,7 @@ def state_metrics(
     for name in names:
         values = [row.metrics[name] for row in results if name in row.metrics]
         metrics[f"{name}_denominator"] = len(values)
-        metrics[name] = ratio(sum(values), len(values))
+        metrics[name] = statistics.mean(values)
     return metrics
 
 
@@ -309,3 +310,78 @@ def recall_at_k(ranked: Sequence[str], reference: AbstractSet[str] | None, k: in
     """Fraction of reference IDs found in the first k positions, if defined."""
     _check_ranking(ranked, reference, k)
     return len(set(ranked[:k]) & reference) / len(reference) if reference else None
+
+
+def precision_ceiling_at_k(
+    pool: Sequence[str], reference: AbstractSet[str] | None, k: int
+) -> float | None:
+    """Return the highest precision at k achievable by reordering a fixed pool.
+
+    Only evaluation may use the reference set. The ceiling is undefined for unlabelled cases.
+    """
+    _check_ranking(pool, reference, k)
+    return None if reference is None else min(k, len(set(pool) & reference)) / k
+
+
+def ranking_result(
+    case_id: str,
+    ranked: Sequence[str],
+    reference: AbstractSet[str] | None,
+    *,
+    cutoffs: Sequence[int] = (1, 5, 10),
+) -> EvaluationResult:
+    """Score one ranking for a benchmark or a paired comparison.
+
+    Args:
+        case_id: Stable identifier of the query.
+        ranked: Distinct record IDs, best first.
+        reference: Known relevant IDs or None for an unlabelled query.
+        cutoffs: Distinct positive ranks to measure.
+
+    Returns:
+        A completed or empty result. Undefined metrics are omitted.
+    """
+    if not cutoffs or len(set(cutoffs)) != len(cutoffs):
+        raise ValueError("Provide distinct positive cutoffs")
+    metrics = {}
+    for k in cutoffs:
+        precision = precision_at_k(ranked, reference, k)
+        recall = recall_at_k(ranked, reference, k)
+        if precision is not None:
+            metrics[f"P@{k}"] = precision
+        if recall is not None:
+            metrics[f"R@{k}"] = recall
+    return EvaluationResult(
+        case_id, "completed" if ranked else "empty", list(ranked), metrics=metrics
+    )
+
+
+def ranking_metrics(
+    rankings: Mapping[str, Sequence[str]],
+    references: Mapping[str, AbstractSet[str] | None],
+    *,
+    cutoffs: Sequence[int] = (1, 5, 10),
+) -> dict[str, float | int | None]:
+    """Average precision and recall across queries with defined scores.
+
+    Args:
+        rankings: Ordered IDs for each query. An empty ranking still counts.
+        references: Relevant IDs for exactly the same queries. Use None for unlabelled cases.
+        cutoffs: Distinct positive ranks to measure.
+
+    Returns:
+        Means, denominators, coverage and case counts. Undefined means are None.
+
+    Raises:
+        ValueError: If there are no cases, the case sets differ or a ranking is invalid.
+    """
+    if not rankings or rankings.keys() != references.keys():
+        raise ValueError("Rankings and references must cover the same non-empty set of queries")
+    cases = [EvaluationCase(q, None, ids, ids is not None) for q, ids in references.items()]
+    rows = [ranking_result(q, ids, references[q], cutoffs=cutoffs) for q, ids in rankings.items()]
+    summary = state_metrics(cases, rows)
+    for k in cutoffs:
+        for name in (f"P@{k}", f"R@{k}"):
+            summary.setdefault(name, None)
+            summary.setdefault(f"{name}_denominator", 0)
+    return summary

@@ -12,6 +12,7 @@ from aware.contracts import (
     WorkflowDefinition,
     WorkflowTool,
 )
+from aware.evaluation import ranking_metrics
 from aware.matching import MatchingWorkflow, index_records
 from aware.matching.model_api import ModelAPI, model_workflow
 from aware.policies import ActionPolicy
@@ -53,4 +54,5 @@ __all__ = [
     "WorkflowTool",
     "index_records",
     "model_workflow",
+    "ranking_metrics",
 ]
