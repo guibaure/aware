@@ -1,8 +1,10 @@
+import hashlib
 import json
 import re
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -24,7 +26,7 @@ from examples.theorem_agent.agent import (
     read_rows,
     reviewed_examples,
 )
-from examples.theorem_agent.evaluate import report
+from examples.theorem_agent.evaluate import ENOUGH, HELD_OUT, held_out, report, summary
 from examples.theorem_agent.model import SETTINGS, Placeholder, connect, settings
 from examples.theorem_agent.review import Reviews, address, make_server
 
@@ -298,6 +300,49 @@ def test_report(pilot, tmp_path):
     assert cells["LLM agent, m, v"][7] == "too few"
     assert "LLM choosing from IDF's first 20, not run yet" in cells
     assert "accepted 2 (1 not cited by the known proof) and rejected 1 (1 cited by it)" in text
+
+
+def test_held_out_families_were_drawn_without_looking_at_the_scores(pilot):
+    families = {row["family_id"] for row in pilot.problems.values()}
+    seen = {pilot.problems[key]["family_id"] for key in ("math-001", "math-002", "math-003")}
+    draw = sorted(
+        families - seen - {"pfr-project"}, key=lambda name: hashlib.sha256(name.encode()).digest()
+    )
+    held = held_out(pilot)
+    assert set(draw[: len(HELD_OUT)]) == HELD_OUT
+    last = sum(row["family_id"] == draw[len(HELD_OUT) - 1] for row in pilot.problems.values())
+    assert len(held) - last < ENOUGH <= len(held)
+
+
+def test_a_trial_leaves_the_held_out_theorems_alone(pilot, tmp_path):
+    held = held_out(pilot)[0]
+    two = replace(pilot, problems={key: pilot.problems[key] for key in (held, "math-001")})
+    series = Series("rerank", "placeholder")
+    runner = make_runner(tmp_path, agent_tools(two, Placeholder(), "placeholder"))
+    file = tmp_path / "runs" / f"{series.label}.jsonl"
+    run.run_series(two, series, 1, runner, tmp_path)
+    assert [row["problem_id"] for row in read_rows(file)] == ["math-001"]
+    run.run_series(two, series, None, runner, tmp_path)
+    assert [row["problem_id"] for row in read_rows(file)] == ["math-001", held]
+
+
+def test_the_held_out_theorems_get_a_comparison_of_their_own(pilot, tmp_path):
+    held = held_out(pilot)
+    row = {"approach": "agent", "model": "m", "version": "v", "suggestions": []}
+    keys = ("math-001", held[0])
+    append_rows(
+        tmp_path / "runs" / "x.jsonl", [{**row, "problem_id": k, "run_id": f"x:{k}"} for k in keys]
+    )
+    append_rows(tmp_path / "decisions.jsonl", [decide(key, "a") for key in keys])
+    text = report(pilot, tmp_path, held)
+    theorems = {
+        line[0]: line[1]
+        for line in (re.split(r"\s*\|\s*", row.strip("| ")) for row in text.splitlines()[:-2])
+    }
+    assert theorems["IDF"] == theorems["*Best possible ranking*"] == "21"
+    assert theorems["LLM agent, m, v"] == "1"
+    assert "Reviewers judged 1 suggestions" in text
+    assert summary(pilot, tmp_path).endswith(f"held-out theorems only:\n\n{text}")
 
 
 @pytest.fixture
