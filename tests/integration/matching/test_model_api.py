@@ -1,6 +1,8 @@
 import json
+import re
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from threading import Thread
 
 import pytest
@@ -241,6 +243,26 @@ def test_model_stages_project_queries_and_records(endpoint):
     assert calls[0][2]["input"] == ["bike", "cycle"]
     prompt = json.loads(calls[1][2]["messages"][1]["content"])
     assert prompt == {"query": "bike", "documents": ["bike", "cycle"]}
+
+
+def test_quick_start_sends_only_the_text_of_the_records(endpoint, monkeypatch):
+    client, calls = endpoint
+    monkeypatch.setenv("EMBEDDING_BASE_URL", client.base_url)
+    monkeypatch.setenv("CHAT_BASE_URL", client.base_url)
+    guide = Path(__file__).parents[3] / "docs" / "matching-quickstart.md"
+    blocks = re.findall(r"```python\n(.*?)```", guide.read_text(encoding="utf8"), re.DOTALL)
+    (example,) = (block for block in blocks if "ModelAPI" in block)
+    names = {}
+    # The code comes from this repository's own guide.
+    exec(example.replace('"chat-model"', '"rank"'), names)  # noqa: S102
+    records = {
+        "a": {"description": "bike", "language": "en", "owner": "private"},
+        "b": {"description": "bike tools", "language": "en", "owner": "private"},
+        "c": {"description": "bike", "language": "fr", "owner": "private"},
+    }
+    assert names["flow"].search(records, {"text": "bike", "language": "en"}) == ("b", "a")
+    assert len(calls) == 2
+    assert "private" not in str(calls)
 
 
 @pytest.mark.parametrize("name", ["query_id", "query_text"])
