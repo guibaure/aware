@@ -113,13 +113,20 @@ def test_the_critic_and_the_ranker_reference_their_observations(play):
     assert objection.assessment is None and objection.run == results[1].run_id
 
 
+@pytest.mark.parametrize("agreements", [1, 2])
 @pytest.mark.parametrize(
     ("dispute", "action"), [("partial", "deliver_partially"), ("wait", "wait")]
 )
-def test_a_lost_reply_and_a_small_budget_ask_for_no_other_call(play, dispute, action):
-    """An objection, one agreement, one call left, and a second advice whose reply was lost."""
-    options = {"dispute": dispute, "max_model_calls": 5, "max_attempts": 1}
-    broken = Team(lost={"arbiter-1"})
+def test_a_lost_reply_and_a_small_budget_ask_for_no_other_call(play, dispute, action, agreements):
+    """An objection, agreements, one call left, and another advice whose reply was lost."""
+    lost = f"arbiter-{agreements}"
+    options = {
+        "dispute": dispute,
+        "arbitration": agreements + 1,
+        "max_model_calls": agreements + 4,
+        "max_attempts": 1,
+    }
+    broken = Team(lost={lost})
     session, work = play(broken, **options)
     with pytest.raises(ConnectionError):
         work()
@@ -131,15 +138,15 @@ def test_a_lost_reply_and_a_small_budget_ask_for_no_other_call(play, dispute, ac
             work()
     else:
         state = work()
-        assert join(session, "arbiter-1").children[0].status == "failed"
-        assert state["resolution"]["advice"] == ["The objection is unfounded."]
+        assert join(session, lost).children[0].status == "failed"
+        assert state["resolution"]["advice"] == ["The objection is unfounded."] * agreements
         assert session.complete(state).criteria["objections"] == "indeterminate"
     assert silent.calls == []
     decision = decision_history(session)[-1]
     assert decision.action == action
     assert len(decision.context.uncertain) == 1
     assert len(open_objections(decision.context.observations)) == 1
-    assert session.usage()["calls"] == 4 and session.usage()["unknown_usage"] == 1
+    assert session.usage()["calls"] == agreements + 3 and session.usage()["unknown_usage"] == 1
 
 
 def test_a_small_budget_refuses_the_arbiter(play):
