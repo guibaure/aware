@@ -15,6 +15,7 @@ AWARE is a Python library for building tool-using workflows, controlling externa
 - **Workflow execution** — Declare steps, branches and reusable subworkflows, or let an agent driver choose a tool.
 - **Action controls** — Set tools to automatic, approval-required or forbidden, always or according to the state of the run. Tools with external effects require an explicit policy. A reviewer can edit the state while approving.
 - **Recovery** — Checkpoint every workflow transition in SQLite or a supplied store. Retry a failed step from the last checkpoint. Resolve uncertain external effects without silently replaying them.
+- **Durable agents** — Journal each model call, delegate to child agents with their own context and budget, and run them locally or on workers.
 - **Benchmark campaigns** — Evaluate named configurations on the same cases. Persist results, resume completed cases, compare baselines and check deployment bounds.
 - **Composable matching** — Combine lexical, semantic, hybrid and model-backed stages over application records of any type. Keep domain rules in the application and store reusable embeddings in SQLite when needed.
 
@@ -152,6 +153,7 @@ The complete [testing, benchmarking and evaluation guide](docs/testing-and-evalu
 ## Project documents
 
 - [Architecture](docs/architecture.md)
+- [Durable execution](docs/durable-execution.md)
 - [Testing, benchmarking and evaluation](docs/testing-and-evaluation.md)
 - [Matching workflows](docs/matching-workflows.md)
 - [Matching quick start](docs/matching-quickstart.md)
