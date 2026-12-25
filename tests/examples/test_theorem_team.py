@@ -20,10 +20,7 @@ from examples.theorem_agent import evaluate, rule, run
 from examples.theorem_agent.agent import (
     OBJECTIVE,
     RULES,
-    Series,
-    agent_tools,
     check,
-    make_runner,
     open_objections,
     qualify,
 )
@@ -116,13 +113,20 @@ def test_the_critic_and_the_ranker_reference_their_observations(play):
     assert objection.assessment is None and objection.run == results[1].run_id
 
 
+@pytest.mark.parametrize("agreements", [1, 2])
 @pytest.mark.parametrize(
     ("dispute", "action"), [("partial", "deliver_partially"), ("wait", "wait")]
 )
-def test_a_lost_reply_and_a_small_budget_ask_for_no_other_call(play, dispute, action):
-    """An objection, one agreement, one call left, and a second advice whose reply was lost."""
-    options = {"dispute": dispute, "max_model_calls": 5, "max_attempts": 1}
-    broken = Team(lost={"arbiter-1"})
+def test_a_lost_reply_and_a_small_budget_ask_for_no_other_call(play, dispute, action, agreements):
+    """An objection, agreements, one call left, and another advice whose reply was lost."""
+    lost = f"arbiter-{agreements}"
+    options = {
+        "dispute": dispute,
+        "arbitration": agreements + 1,
+        "max_model_calls": agreements + 4,
+        "max_attempts": 1,
+    }
+    broken = Team(lost={lost})
     session, work = play(broken, **options)
     with pytest.raises(ConnectionError):
         work()
@@ -134,15 +138,15 @@ def test_a_lost_reply_and_a_small_budget_ask_for_no_other_call(play, dispute, ac
             work()
     else:
         state = work()
-        assert join(session, "arbiter-1").children[0].status == "failed"
-        assert state["resolution"]["advice"] == ["The objection is unfounded."]
+        assert join(session, lost).children[0].status == "failed"
+        assert state["resolution"]["advice"] == ["The objection is unfounded."] * agreements
         assert session.complete(state).criteria["objections"] == "indeterminate"
     assert silent.calls == []
     decision = decision_history(session)[-1]
     assert decision.action == action
     assert len(decision.context.uncertain) == 1
     assert len(open_objections(decision.context.observations)) == 1
-    assert session.usage()["calls"] == 4 and session.usage()["unknown_usage"] == 1
+    assert session.usage()["calls"] == agreements + 3 and session.usage()["unknown_usage"] == 1
 
 
 def test_a_small_budget_refuses_the_arbiter(play):
@@ -294,7 +298,7 @@ def test_a_link_needs_the_series_that_it_replaces(command):
     options = ("team", "--offline", "--limit", 1, "--review", "off", "--state-dir", folder)
     with pytest.raises(SystemExit, match="No run belongs to team-typo"):
         execute(run, *options, "--after", "team-typo", "--reason", "Better")
-    execute(run, *options)
+    execute(run, *options, "--repetition", 1)
     execute(run, *options, "--repetition", 2)
     first, second = sorted(exports())
     # Both exist and neither replaced the other, so a link would rewrite their history.
@@ -327,9 +331,11 @@ def interrupt(*arguments, **options):
     raise KeyboardInterrupt
 
 
-def test_the_plain_run_exports_what_a_new_judgement_needs(pilot, tmp_path):
-    runner = make_runner(tmp_path, agent_tools(pilot, Placeholder(), "placeholder"))
-    run.run_series(pilot, Series("rerank-50", "placeholder"), 1, runner, tmp_path)
-    (file,) = (tmp_path / "runs").glob("*.jsonl")
+def test_the_plain_run_exports_what_a_new_judgement_needs(pilot, tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "RESULTS", tmp_path)
+    monkeypatch.setattr("examples.theorem_agent.durable.settings", lambda: {})
+    monkeypatch.setattr(sys, "argv", ["run", "rerank-50", "--limit", "1"])
+    run.main()
+    (file,) = (tmp_path / "placeholder/runs").glob("*.jsonl")
     row = json.loads(file.read_text())
     assert evaluate.acceptance(row).verdict == row["acceptance"]["verdict"] == "satisfied"

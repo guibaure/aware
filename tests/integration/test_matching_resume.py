@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from aware import ExecutionManifest, Journal, MatchingWorkflow, WorkflowRunner
@@ -237,3 +239,189 @@ def test_a_repeated_filter_keeps_its_log_wherever_the_run_stops(tmp_path):
     direct = flow.run({"a": "x", "b": "xx", "c": "xxx"}, "q").candidates
     for batch in (direct, resumed):
         assert [d.identity for d in batch.decisions] == ["a", "b", "c", "a", "b", "c"]
+
+
+RECORDS = {"p": "pear", "a": "apple", "f": "fig"}
+
+
+def lexical_run(tmp_path, record_text, *, model_stages=(), stages=None, records=RECORDS):
+    """Return a function that starts a run on batches, one step for each."""
+    flow = MatchingWorkflow.lexical(record_text=record_text)
+    for name, stage in (stages or {}).items():
+        flow = flow.then(name, stage)
+    spec = ExecutionManifest("v1", *resolve({}, {}, None), OBJECTIVE)
+    bindings = {
+        "catalogue": records,
+        "catalogue_revision": "1",
+        "external_effect": False,
+        "model_stages": model_stages,
+    }
+    _, tools, codec = compile_matching_workflow(flow, bindings, spec)
+    journal = Journal(tmp_path / "db", RULES)
+
+    def run(key, *batches):
+        session = journal.open(key, spec)
+        states = [
+            tools["match"].durable(codec.decode(codec.encode(batch)), str(i), session)
+            for i, batch in enumerate(batches)
+        ]
+        return session, [
+            [result.candidates.identities for result in state["results"]] for state in states
+        ]
+
+    return run
+
+
+def test_a_preparation_is_saved_once_by_catalogue_batch_and_view(tmp_path):
+    prepared = []
+
+    def text(record):
+        prepared.append(record)
+        return record
+
+    run = lexical_run(tmp_path, text)
+    fruit = {"queries": ["pear", "fig"]}
+    hidden = {"queries": ["fig"], "excluded_by_id": {"fig": ["p"]}}
+    _, first = run("first", fruit, fruit, {"queries": ["apple"]})
+    assert first == [[("p",), ("f",)], [("p",), ("f",)], [("a",)]]
+    assert prepared == ["pear", "apple", "fig"]
+    # Another run of the same workflow reuses the catalogue. A new view needs its own.
+    session, second = run("second", fruit, hidden)
+    assert second == [[("p",), ("f",)], [("f",)]]
+    assert prepared == ["pear", "apple", "fig", "apple", "fig"]
+    with session.journal.transaction() as db:
+        shared = db.execute("select path from matching_steps where run=''").fetchall()
+        runs = db.execute("select run from matching_steps where path like '%/catalogue'").fetchall()
+    # Two views of the catalogue, and three batches.
+    assert len(shared) == 5
+    assert sorted(run for (run,) in runs) == ["first"] * 3 + ["second"] * 2
+
+
+def test_a_preparation_that_asked_a_model_stays_in_its_run(tmp_path):
+    from aware.matching.transitions import model_call
+
+    asked = []
+
+    def describe(record):
+        def ask():
+            asked.append(record)
+            return record
+
+        return model_call("describe-" + record, record, ask)
+
+    run = lexical_run(tmp_path, describe)
+    fruit = {"queries": ["pear"]}
+    session, _ = run("first", fruit, fruit)
+    assert asked == ["pear", "apple", "fig"]
+    session.complete(None)
+    session.rerun("again")
+    again, _ = run("again", fruit)
+    assert asked == ["pear", "apple", "fig"] * 2
+    assert session.usage()["calls"] == again.usage()["calls"] == 3
+
+
+def test_another_catalogue_with_the_same_revision_shares_nothing(tmp_path):
+    for key, records in ("first", {"x": "apple"}), ("second", {"x": "pear"}):
+        _, (results,) = lexical_run(tmp_path, str, records=records)(key, {"queries": ["apple"]})
+        assert results == [("x",) if key == "first" else ()]
+
+
+def test_a_batch_prepared_from_the_reply_of_a_model_is_not_shared(tmp_path, monkeypatch):
+    from aware.matching.preparation import BuilderPreparation
+    from aware.matching.transitions import model_call
+
+    prepare_catalogue = BuilderPreparation.prepare_catalogue
+    prepare_batch = BuilderPreparation.prepare_batch
+    replies = iter(["apple", "pear"])
+
+    def translate(self, catalogue, requirements):
+        context = prepare_catalogue(self, catalogue, requirements)
+        word = model_call("translate", {}, lambda: next(replies))
+        return replace(context, records={**context.records, "word": word})
+
+    def rewrite(self, queries, catalogue, requirements):
+        contexts = prepare_batch(self, queries, catalogue, requirements)
+        return tuple(replace(item, source=catalogue.records["word"]) for item in contexts)
+
+    monkeypatch.setattr(BuilderPreparation, "prepare_catalogue", translate)
+    monkeypatch.setattr(BuilderPreparation, "prepare_batch", rewrite)
+    run = lexical_run(tmp_path, str)
+    for key, found in ("first", "a"), ("second", "p"):
+        _, (results,) = run(key, {"queries": ["any"]})
+        assert results == [(found,)]
+
+
+def test_an_opaque_catalogue_stays_in_its_run(tmp_path):
+    from aware.matching.transitions import Scope, checkpoint, recording
+
+    journal, prepared = Journal(tmp_path / "db", RULES), []
+    spec = ExecutionManifest("v1", *resolve({}, {}, None), OBJECTIVE)
+    for key in "first", "first", "second":
+        with recording(Scope(journal.open(key, spec), "match/0", "inputs", (), "flow", "match/0")):
+            checkpoint("catalogue", lambda k=key: prepared.append(k), shared=object)
+    assert prepared == ["first", "second"]
+
+
+@pytest.mark.parametrize("opaque", [True, False])
+def test_an_opaque_stage_is_one_call(tmp_path, opaque):
+    from aware.matching.transitions import model_call
+
+    sent = []
+
+    def ask():
+        sent.append("request")
+        return "reply"
+
+    def rank(ctx):
+        model_call("rank", {}, ask)
+        return ctx.current
+
+    stages = {"ranker": rank}
+    run = lexical_run(tmp_path, str, stages=stages, model_stages=("ranker",) if opaque else ())
+    session, _ = run("job", {"queries": ["pear"]})
+    assert sent == ["request"]
+    assert session.usage()["calls"] == session.context().used == 1
+
+
+@pytest.mark.parametrize(
+    ("rows", "error"),
+    [
+        ([("a", "retained"), ("b", "retained")], "Incomplete"),
+        ([("a", "retained"), ("b", "retained"), ("unknown", "retained")], "Incomplete"),
+        ([("a", "retained"), ("b", "retained"), ("b", "retained")], "Incomplete"),
+        ([("b", "retained"), ("a", "retained"), ("c", "retained")], "reordered"),
+        ([("a", "retained"), ("b", "retained"), ("c", "dropped")], "Invalid decision"),
+        ([("a", "retained"), ("b", "retained"), ("c", "excluded")], "Nothing supports"),
+    ],
+)
+def test_a_filter_accounts_for_every_candidate(rows, error):
+    from aware.matching import Decision, FilterResult
+
+    batch = CandidateBatch(tuple(map(Candidate, "abc")))
+    log = FilterResult(tuple(Decision(key, verdict, "rule", "read") for key, verdict in rows))
+    with pytest.raises(ValueError, match=error):
+        log.apply(batch, indeterminate="retain")
+
+
+@pytest.mark.parametrize("evidence", ["text", ("",), (1,)])
+def test_evidence_must_be_references(evidence):
+    from aware.matching import Decision, FilterResult
+
+    log = FilterResult((Decision("a", "excluded", "rule", "read", evidence),))
+    with pytest.raises(ValueError, match="Invalid evidence"):
+        log.apply(CandidateBatch((Candidate("a"),)), indeterminate="retain")
+
+
+@pytest.mark.parametrize(("policy", "kept"), [("retain", ("a", "c")), ("exclude", ("a",))])
+def test_a_filter_keeps_why_it_excluded_or_doubted_a_candidate(policy, kept):
+    from aware.matching import Decision, FilterResult
+
+    decisions = (
+        Decision("a", "retained", "same-part", "same reference", ("extraction:1",)),
+        Decision("b", "excluded", "same-part", "another reference", ("extraction:2",)),
+        Decision("c", "indeterminate", "same-part", "nothing was extracted"),
+    )
+    batch = CandidateBatch(tuple(map(Candidate, "abc")))
+    result = FilterResult(decisions).apply(batch, indeterminate=policy)
+    assert result.identities == kept
+    assert result.decisions == decisions

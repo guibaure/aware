@@ -1,12 +1,24 @@
 import base64
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from threading import Barrier
+from unittest.mock import Mock
 
 import pytest
 
-from aware import ExecutionManifest, Journal, OperationResult
+from aware import (
+    ActionPolicy,
+    ExecutionManifest,
+    Journal,
+    OperationResult,
+    SQLiteRunStore,
+    Step,
+    WorkflowDefinition,
+    WorkflowRunner,
+    WorkflowTool,
+)
 from aware.config import resolve
 from aware.control import Control
 from aware.execution import digest
@@ -241,6 +253,40 @@ def test_meta_prompt_revalidate_and_specialise(tmp_path):
     assert len(calls) == 1
 
 
+def test_a_generated_prompt_survives_a_crash_and_a_refusal(tmp_path):
+    from aware.prompts import ModelInvocationIdentity, RenderedPrompt, generate_prompt
+
+    journal = Journal(tmp_path / "ops", RULES)
+    identity = ModelInvocationIdentity(RenderedPrompt("[]", "null"), "provider", "demo", "r1", "{}")
+    definition = {
+        "revision": "1",
+        "messages": [{"role": "user", "parts": ["Hello"]}],
+        "schema": {"type": "unknown"},
+    }
+
+    def generate(invoke, check=None):
+        session = journal.open("root", manifest(tmp_path))
+        return generate_prompt(session, "generate", identity, invoke, {}, check)
+
+    with journal.transaction() as db:
+        db.execute("""create trigger crash before update of output on operations
+        when new.output is not null begin select raise(abort,'crash'); end""")
+    with pytest.raises(sqlite3.IntegrityError, match="crash"):
+        generate(lambda op: OperationResult(definition, {}))
+    with journal.transaction() as db:
+        db.execute("drop trigger crash")
+
+    def refuse(prompt):
+        raise ValueError(f"Not a JSON Schema: {prompt.schema}")
+
+    with pytest.raises(ValueError, match="Not a JSON Schema"):
+        generate(pytest.fail, refuse)
+    checked = []
+    prompt = generate(pytest.fail, checked.append)
+    assert checked == [prompt] == [generate(pytest.fail, refuse)]
+    assert journal.open("root", manifest(tmp_path)).usage()["calls"] == 1
+
+
 @pytest.mark.parametrize(
     "part", [{"fragment": "missing"}, {"variable": []}, {"variable": "unknown"}]
 )
@@ -288,3 +334,94 @@ def test_three_model_roles_and_budget(tmp_path):
         assert len(result["suggestions"]) == 10
         assert session.usage()["usage"] == {"prompt_tokens": 12}
     assert seen == ["research", "rank", "critique"]
+
+
+@pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("known", [False, True])
+def test_a_known_effect_leaves_nothing_pending(tmp_path, separate, known):
+    journal, spec, sent = Journal(tmp_path / "ops", RULES), manifest(tmp_path), []
+
+    def send(state, key):
+        sent.append(key)
+        raise ConnectionError("lost")
+
+    def runner(session):
+        tool = WorkflowTool("send", send, external_effect=True)
+        flow = WorkflowDefinition("w", (Step("s", "send"),), "s", OBJECTIVE)
+        store = SQLiteRunStore(tmp_path / "runs") if separate else None
+        policies = {"send": ActionPolicy.AUTOMATIC}
+        return WorkflowRunner(
+            {"send": tool}, store, definition=flow, policies=policies, session=session
+        )
+
+    assert runner(journal.open("p", spec)).start({"sent": False}).status == "uncertain"
+    session = journal.open("p", spec)
+    if known:  # The reply is in the journal, so nobody has to state the outcome.
+        (_, location, attempt), *_ = session.context().uncertain
+        session.reconcile(location, attempt, OperationResult('{"sent":true}', {}), "provider log")
+        with pytest.raises(ValueError, match="saved"):
+            runner(session).resume("p", resolution="completed", completed_state={"sent": True})
+        result = runner(session).resume("p", resolution="retry")
+    else:
+        result = runner(session).resume("p", resolution="completed", completed_state={"sent": True})
+        assert result.trace[-1]["outcome"] == "resolved_completed"
+    assert (result.status, result.state, len(sent)) == ("completed", {"sent": True}, 1)
+    assert session.context().uncertain == ()
+    session.complete(result.state)
+
+
+@pytest.mark.parametrize("table", ["operations", "transitions"])
+def test_a_known_effect_and_its_transition_are_saved_together(tmp_path, table):
+    journal, spec, sent = Journal(tmp_path / "ops", RULES), manifest(tmp_path), []
+
+    def send(state, key):
+        sent.append(key)
+        raise ConnectionError("lost")
+
+    def runner():
+        return WorkflowRunner(
+            {"send": WorkflowTool("send", send, external_effect=True)},
+            definition=WorkflowDefinition(
+                "w", (Step("s", "send", "t"), Step("t", "send")), "s", OBJECTIVE
+            ),
+            policies={"send": ActionPolicy.APPROVAL},
+            session=journal.open("p", spec),
+        )
+
+    runner().start(0)
+    assert runner().resume("p", approve=True).status == "uncertain"
+    with journal.transaction() as db:
+        event = "update of output on operations" if table == "operations" else "insert on events"
+        when = "new.output is not null" if table == "operations" else "new.kind='completed'"
+        db.execute(
+            f"create trigger crash before {event} when {when} "
+            "begin select raise(abort,'crash'); end"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="crash"):
+        runner().resume("p", resolution="completed", completed_state=1)
+    with journal.transaction() as db:
+        db.execute("drop trigger crash")
+        assert db.execute("select output from operations").fetchone() == (None,)
+    result = runner().resume("p", resolution="retry")
+    assert (result.status, result.state, len(sent)) == ("awaiting_approval", 1, 1)
+
+
+def test_a_durable_step_settles_its_own_operations(tmp_path):
+    session = Journal(tmp_path / "ops", RULES).open("p", manifest(tmp_path))
+    lose = Mock(side_effect=ConnectionError("lost"))
+
+    def step(state, key, session):
+        return session.perform("ask", {}, lose, str, model=True)
+
+    tool = WorkflowTool("ask", lambda state, key: state, external_effect=True, durable=step)
+    flow = WorkflowDefinition("w", (Step("s", "ask"),), "s", OBJECTIVE)
+    policies = {"ask": ActionPolicy.AUTOMATIC}
+    runner = WorkflowRunner({"ask": tool}, definition=flow, policies=policies, session=session)
+    assert runner.start("q").status == "uncertain"
+    with pytest.raises(ValueError, match="Reconcile the operation 'ask'"):
+        runner.resume("p", resolution="completed", completed_state="a")
+    ((_, location, attempt),) = session.context().uncertain
+    session.reconcile(location, attempt, OperationResult("a", {}), "provider log")
+    result = runner.resume("p", resolution="retry")
+    assert (result.status, result.state) == ("completed", "a")
+    lose.assert_called_once()

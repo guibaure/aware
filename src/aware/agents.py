@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from aware.config import DEFAULTS
 from aware.contracts import WorkflowTool
 from aware.execution import (
     INHERITED,
@@ -31,6 +32,8 @@ class BudgetGrant:
 
 
 Contracts = Mapping[str, Callable[[Any], Any]]
+# What a child receives without being told. The application passes anything else as an input.
+SHARED = (*DEFAULTS, "deadline")
 
 
 @dataclass(frozen=True)
@@ -39,7 +42,8 @@ class DelegationSpec:
 
     Attributes:
         target: Versioned name of the child's role or definition.
-        inputs: The only context that the child receives.
+        inputs: The only context that the child receives. It inherits the execution options of its
+            parent and its deadline, but no other setting.
         capabilities: What its operations may use: "model", "local" or both.
         budget: The calls reserved for it.
         objective: What it must achieve. It inherits the constraints of its parent.
@@ -171,7 +175,7 @@ def prepare(parent: Session, group: str, specs: tuple[DelegationSpec, ...]) -> d
             raise ValueError("Invalid grant")
         spec.objective.require(parent.journal.rules)
         settings = {
-            **{k: v for k, v in config.items() if k not in ("context", "output_contract")},
+            **{k: v for k, v in config.items() if k in SHARED},
             "max_model_calls": spec.budget.calls,
             "max_depth": config["max_depth"] - 1,
             "capabilities": spec.capabilities,
@@ -207,7 +211,16 @@ def _grant(manifest: str) -> str:
 
 
 def child_session(parent: Session, key: str) -> Session:
-    """Open only a direct child with its recorded context."""
+    """Open only a direct child with its recorded context.
+
+    Raises:
+        PermissionError: If the run isn't a direct child.
+        StaleDecisionError: If a constraint of the parent now refuses the decision that created
+            the group, and no child of the group has started.
+        RuntimeError: If the parent session is stale.
+    """
+    from aware.decisions import recheck
+
     with parent.journal.transaction() as db:
         row = db.execute(
             "select manifest from links join runs on child=id where parent=? and child=?",
@@ -219,6 +232,7 @@ def child_session(parent: Session, key: str) -> Session:
             "select 1 from runs where id=? and generation=?", (parent.key, parent.generation)
         ).fetchone():
             raise RuntimeError("Stale owner")
+        recheck(parent, key)
         return parent.journal.open(key, ExecutionManifest.decode(row[0]))
 
 
@@ -316,8 +330,9 @@ def settle(
 
     Raises:
         OperationPendingError: If the application hasn't decided yet.
-        ValueError: If a proposal is missing, repeated or unknown, if nothing justifies the
-            resolution, or if it names an unknown decision or observation.
+        ValueError: If a proposal is missing, repeated or unknown, if it is disputed without
+            evidence, if nothing justifies the resolution, or if it names an unknown decision or
+            observation.
     """
     children = sorted(child.run_id for child in joined.children)
     completed = {child.run_id for child in joined.children if child.status == "completed"}
@@ -332,6 +347,8 @@ def settle(
         named = [*raw["retained"], *(item["run_id"] for item in raw["disputed"])]
         if sorted(named) != children or not raw["justification"].strip():
             raise ValueError("Retain or dispute each proposal once, with a justification")
+        if not all(item.get("evidence") for item in raw["disputed"]):
+            raise ValueError("Give the evidence against each disputed proposal")
         if not completed.issuperset(raw["retained"]):
             raise ValueError("Cannot retain a child without a proposal")
         resolution = asdict(ResolutionResult(**raw))
@@ -365,7 +382,7 @@ def schedule(
     parent: Session,
     group: str,
     specs: tuple[DelegationSpec, ...],
-    run: Callable[[Session], Any],
+    run: Callable[[Session], Any] | Mapping[str, Callable[[Session], Any]],
     contracts: Contracts | None = None,
 ) -> JoinResult:
     """Run outstanding children under the parent's concurrency limit.
@@ -373,10 +390,28 @@ def schedule(
     A `ChildFailedError` closes its child as failed. Any other exception, including an output
     that breaks its contract, interrupts the group, and the next call continues with the
     unfinished children.
+
+    Args:
+        parent: The run that delegates.
+        group: Stable name of this group.
+        specs: One specification per child.
+        run: Runs a child, or one function per target when the children have different roles.
+        contracts: Validators by contract name.
+
+    Raises:
+        ValueError: If a target or an output contract isn't registered. Nothing is reserved.
+        StaleDecisionError: If a constraint of the parent now refuses the decision that created
+            the group, and no child of the group has started.
     """
-    for spec in specs:
-        _validator(spec.output_contract, contracts)  # Before the children spend anything.
+    from aware.decisions import recheck
+
+    runners = run if isinstance(run, Mapping) else {spec.target: run for spec in specs}
+    for spec in specs:  # Before the children spend anything.
+        _validator(spec.output_contract, contracts)
+        if spec.target not in runners:
+            raise ValueError(f"Unregistered target: {spec.target}")
     keys = delegate(parent, group, specs)
+    targets = dict(zip(keys, (runners[spec.target] for spec in specs), strict=True))
 
     def dispatch(key: str) -> None:
         with parent.journal.transaction() as db:
@@ -396,6 +431,7 @@ def schedule(
                 "select 1 from events where run in (?,?) and kind='cancelled'", (parent.key, key)
             ).fetchone():
                 raise RuntimeError("Run cancelled")
+            recheck(parent, key)
             generation, revision = db.execute(
                 "update runs set generation=generation+1 where id=? returning generation,revision",
                 (key,),
@@ -409,7 +445,7 @@ def schedule(
                 parent.retry_pending,
             )
         try:
-            output = run(child)
+            output = targets[key](child)
         except ChildFailedError as exc:
             fail(child, str(exc) or "Unspecified failure")
         else:

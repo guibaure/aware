@@ -1,6 +1,7 @@
 """Versioned JSON prompt composition without expression evaluation."""
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -127,15 +128,21 @@ def generate_prompt(
     request: ModelInvocationIdentity,
     execute: Executor,
     values: dict[str, Any],
+    check: Callable[[RenderedPrompt], object] | None = None,
 ) -> RenderedPrompt:
     """Persist a generated definition before interpreting its declarative segments.
 
     The executor returns a definition object. Only the caller supplies bindings.
+
+    AWARE doesn't check that `schema` is a valid JSON Schema, nor what the messages ask. To refuse
+    a definition before it is published, pass a `check` that raises, such as a full validator.
     """
 
     def validate(raw: Any) -> str:
         definition = PromptDefinition.freeze(raw)
-        render_prompt(definition, values)
+        rendered = render_prompt(definition, values)
+        if check:
+            check(rendered)
         return definition.source
 
     source = session.perform(

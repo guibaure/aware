@@ -231,10 +231,11 @@ class ModelAPI:
                 },
                 {"role": "user", "content": json.dumps(prompt)},
             ]
+            options = {"response_format": {"type": "json_object"}}
             data = model_call(
                 "rank",
-                {"model": model, "messages": messages, "provider": self.base_url},
-                lambda: self.chat(model, messages, response_format={"type": "json_object"}),
+                {"model": model, "messages": messages, "provider": self.base_url, **options},
+                lambda: self.chat(model, messages, **options),
             )
             indices = json.loads(data["choices"][0]["message"]["content"])["order"]
             if not isinstance(indices, list) or any(

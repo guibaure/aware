@@ -1,6 +1,6 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from threading import Barrier
 from unittest.mock import Mock
 
@@ -22,6 +22,7 @@ from aware import (
     OperationResult,
     PendingOperation,
     ResolutionResult,
+    StaleDecisionError,
     Step,
     Subworkflow,
     WorkflowDefinition,
@@ -35,6 +36,7 @@ from aware import (
     fail,
     finish,
     join,
+    schedule,
     settle,
 )
 from aware.config import DEFAULTS
@@ -482,10 +484,17 @@ def test_a_client_replaces_a_paused_run(journal):
     request = {"run": "old", "request_id": "one", "definition": "flow", "input": 1}
     control.command("/start", request, queued.append)
     control.advance(queued.pop(), lose)
-    assert control.command("/status", {"run": "old"}, pytest.fail)["status"] == "paused"
+    status = control.command("/status", {"run": "old"}, pytest.fail)
+    assert (status["status"], status["acceptance"]["verdict"]) == ("paused", "indeterminate")
+    assert status["acceptance"]["criteria"] == {"has_output": "indeterminate"}
 
-    request = {"run": "new", "request_id": "two", "definition": "flow", "input": 2}
-    control.command("/start", {**request, "replaces": "old", "reason": "typo"}, queued.append)
+    link = {"replaces": "old", "reason": "typo", "revision": status["revision"]}
+    request = {"run": "new", "request_id": "two", "definition": "flow", "input": 2, **link}
+    for revision, error in (None, ValueError), (status["revision"] - 1, RuntimeError):
+        with pytest.raises(error, match=r"(?i)revision"):
+            control.command("/start", {**request, "revision": revision}, pytest.fail)
+    assert control.command("/status", {"run": "old"}, pytest.fail) == status
+    control.command("/start", request, queued.append)
     assert control.command("/status", {"run": "old"}, pytest.fail)["status"] == "cancelled"
     (session,) = queued
     assert session.replaces() == ("old", "typo")
@@ -681,12 +690,14 @@ def test_a_failed_child_reserves_nothing(journal):
 
 def test_reuse_after_another_input_needs_dependencies(journal):
     control = Control(journal, {"flow": Workflow(OBJECTIVE, lambda *_: "done")}, 10)
-    queued = []
-    for run, extra in ("alice", {}), ("bob", {"replaces": "alice", "reason": "typo"}):
+    queued, extra = [], {}
+    for run in "alice", "bob":
         request = {"run": run, "request_id": run, "definition": "flow", "input": run}
         control.command("/start", {**request, **extra}, queued.append)
         if run == "alice":
-            item = observe(queued.pop())
+            replaced = queued.pop()
+            item = observe(replaced)
+            extra = {"replaces": "alice", "reason": "typo", "revision": replaced.revision}
     with pytest.raises(ValueError):
         queued[0].adopt(item.identity)
     with pytest.raises(ValueError):
@@ -770,3 +781,153 @@ def test_an_answer_is_not_recorded_without_the_rules(journal, tmp_path):
     bare = Journal(tmp_path / "runs").resume("p", 0)
     with pytest.raises(ValueError):
         bare.record("answer", "yes")
+
+
+CALM = replace(MANIFEST, objective=replace(OBJECTIVE, constraints=("calm",)))
+WORK = [Intent("ask", {"q": 1}, model=True), Intent("ask", {}), Group("g", (CHILD, CHILD))]
+
+
+def calm(context, action):
+    """Allow work with one spare call, as long as nobody objects."""
+    room = context.left >= (2 if isinstance(action.reserves, Group) else 1)
+    return not action.reserves or (room and not context.observations)
+
+
+@pytest.fixture
+def strict(tmp_path):
+    return Journal(tmp_path / "strict", {**RULES, "calm": calm})
+
+
+def carry_out(session, work, execute):
+    """Start the work that a decision reserved."""
+    if isinstance(work, Intent):
+        return session.perform(work.location, work.inputs, execute, str, model=work.model)
+    return schedule(session, work.name, work.specs, lambda child: execute(None).raw)
+
+
+@pytest.mark.parametrize("work", WORK)
+def test_decided_work_does_not_start_once_a_constraint_refuses_it(strict, work):
+    session = strict.open("p", CALM)
+    act = Action("act", "calm so far", reserves=work)
+    first = decide(session, "next", "policy", lambda _: (act,))
+    reserved = session.context().reserved
+    observe(session)
+    for _ in range(2):  # The refusal leaves the reservation until the run decides again.
+        with pytest.raises(StaleDecisionError, match="next: calm now refuses act"):
+            carry_out(session, work, pytest.fail)
+    if isinstance(work, Group):
+        with pytest.raises(StaleDecisionError):
+            child_session(session, first.reserved[0])
+    assert session.context().reserved == reserved
+
+    second = decide(session, "next", "policy", lambda _: (act, STOP))
+    assert (second.action, second.refused) == ("stop", {"act": "calm"})
+    assert decision_history(session) == (first, second)
+    assert decide(session, "next", "policy", pytest.fail) == second
+    assert (session.context().used, session.context().reserved) == (0, 0)
+    if isinstance(work, Group):
+        assert {child.status for child in join(session, "g").children} == {"cancelled"}
+    session.complete("done")
+
+
+@pytest.mark.parametrize("work", WORK)
+def test_decided_work_starts_if_the_constraints_still_allow_it(strict, work):
+    # Its own reservation leaves too few calls for the constraint, which must not count it.
+    calls = {"max_model_calls": 5 if isinstance(work, Group) else 1}
+    session = strict.open("p", replace(CALM, settings={**DEFAULTS, **calls}))
+    decide(session, "next", "policy", lambda _: (Action("act", "calm", reserves=work),))
+    assert carry_out(session, work, lambda op: OperationResult("done", {}))
+
+
+def test_a_call_does_not_outlive_its_withdrawn_decision(strict, monkeypatch):
+    """The run decides again between the moment a call is prepared and the moment it is sent."""
+    session = strict.open("p", CALM)
+    decide(session, "next", "policy", lambda _: (ASK,))
+    attempt = session._attempt
+
+    def withdraw_first(*arguments):
+        monkeypatch.setattr(session, "_attempt", attempt)
+        observe(session)
+        assert decide(session, "next", "policy", lambda _: (ASK, STOP)).action == "stop"
+        return attempt(*arguments)
+
+    monkeypatch.setattr(session, "_attempt", withdraw_first)
+    for _ in range(2):
+        with pytest.raises(StaleDecisionError, match="withdrawn"):
+            session.perform("ask", {}, pytest.fail, str, model=True)
+    assert (session.context().used, session.context().reserved) == (0, 0)
+
+
+def test_the_second_check_sees_the_objective_that_was_declared(tmp_path):
+    def declares_it(context, action):
+        specs = action.reserves.specs if action.reserves else ()
+        return not context.observations or all(s.objective.constraints for s in specs)
+
+    session = Journal(tmp_path / "db", {**RULES, "calm": declares_it}).open("p", CALM)
+    act = Action("act", "calm", reserves=Group("g", (CHILD,)))
+    decide(session, "next", "policy", lambda _: (act,))
+    observe(session)
+    assert not declares_it(session.context(), act)
+    with pytest.raises(StaleDecisionError):
+        schedule(session, "g", (CHILD,), pytest.fail)
+
+
+def test_a_group_that_started_is_not_refused_half_way(strict):
+    session = strict.open("p", CALM)
+    group = Group("g", (CHILD, CHILD))
+    first = decide(session, "next", "policy", lambda _: (Action("act", "calm", reserves=group),))
+    observe_child = child_session(session, first.reserved[0])
+    observe(observe_child)
+    finish(observe_child, "answer")
+    assert session.observations()
+    assert decide(session, "next", "policy", pytest.fail) == first
+    finish(child_session(session, first.reserved[1]), "answer")
+    assert len(join(session, "g").children) == 2
+
+
+def test_a_withdrawal_survives_an_interruption(strict, monkeypatch):
+    session = strict.open("p", CALM)
+    act = Action("act", "calm so far", reserves=WORK[0])
+    first = decide(session, "next", "policy", lambda _: (act,))
+    observe(session)
+    with pytest.raises(KeyboardInterrupt):
+        decide(session, "next", "policy", Mock(side_effect=KeyboardInterrupt))
+    assert session.context().reserved == 0
+    resumed = strict.open("p", CALM)
+    second = decide(resumed, "next", "policy", lambda _: (STOP,))
+    assert decision_history(resumed) == (first, second)
+
+
+def test_a_repetition_takes_inputs_but_no_reply_of_a_model(journal, tmp_path):
+    files, run = Artifacts(tmp_path / "files"), journal.open("p", MANIFEST)
+    (key,) = delegate(run, "g", (CHILD,))
+    child = child_session(run, key)
+    given, drawn = files.put(key, b"extract"), files.put(key, b"drawing")
+    child.perform("read", {}, lambda op: OperationResult(asdict(given), {}), dict)
+    refused = files.put(key, b"refused")
+    replies = iter([asdict(refused), asdict(drawn)])
+
+    def draw(**options):
+        def check(raw):
+            if raw == asdict(refused):
+                raise ValueError("Draw it again")
+            return raw
+
+        ask = lambda op: OperationResult(next(replies), {})  # noqa: E731
+        return child.perform("draw", {}, ask, check, model=True, **options)
+
+    with pytest.raises(ValueError, match="again"):
+        draw()
+    draw(retry=True)
+    finish(child, "answer")
+    run.complete("done")
+    linked = journal.fork("p", "linked", MANIFEST, reason="review")
+    repeat = run.rerun("repeat")
+    for new in linked, repeat:
+        assert files.read(new.key, files.adopt(new, given)) == b"extract"
+    assert files.read("linked", files.adopt(linked, drawn)) == b"drawing"
+    for reply in refused, drawn:
+        with pytest.raises(PermissionError, match="repetition"):
+            files.adopt(repeat, reply)
+    with pytest.raises(PermissionError, match="belong"):
+        files.adopt(repeat, files.put("other", b"private"))

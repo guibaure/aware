@@ -4,167 +4,71 @@
 ![Python 3.11–3.15](https://img.shields.io/badge/python-3.11%E2%80%933.15-blue)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-green.svg)](LICENSE)
 
-**Agentic Workflow Automation, Recovery & Evaluation**
+AWARE (Agentic Workflow Automation, Recovery & Evaluation) is a Python library for
+**hierarchical multiagentic workflows**.
 
-AWARE is a Python library for building tool-using workflows, controlling external actions, recovering interrupted runs, and measuring outcomes. It has no runtime dependencies. The API is in alpha and may change before the first release.
+A parent agent assigns tasks to child agents and reviews their results. Children
+inherit their parent's constraints and can delegate further, up to a depth you set.
 
-[Run the durable single-agent and team examples](docs/durable-execution.md) with a simulated model, then evaluate saved outputs without a model connection. The guide covers recovery guarantees, worker configuration and current limitations.
-
-## What it provides
-
-- **Workflow execution** — Declare steps, branches and reusable subworkflows, or let an agent driver choose a tool.
-- **Action controls** — Set tools to automatic, approval-required or forbidden, always or according to the state of the run. Tools with external effects require an explicit policy. A reviewer can edit the state while approving.
-- **Recovery** — Checkpoint every workflow transition in SQLite or a supplied store. Retry a failed step from the last checkpoint. Resolve uncertain external effects without silently replaying them.
-- **Durable agents** — Journal each model call, delegate to child agents with their own context and budget, and run them locally or on workers.
-- **Benchmark campaigns** — Evaluate named configurations on the same cases. Persist results, resume completed cases, compare baselines and check deployment bounds.
-- **Composable matching** — Combine lexical, semantic, hybrid and model-backed stages over application records of any type. Keep domain rules in the application and store reusable embeddings in SQLite when needed.
-
-## Install
-
-AWARE requires Python 3.11 or later. Install from a checkout:
-
-```console
-pip install .
-```
-
-To work on AWARE itself, follow the [contributing guide](CONTRIBUTING.md).
+AWARE saves progress in SQLite so you can resume interrupted runs without repeating
+completed work. The library has no runtime dependencies. The API is in alpha.
 
 ## Quick start
 
-### Run a workflow with an approval
+The [theorem team](examples/theorem_agent/durable.py) predicts which mathematical
+results a proof cites.
 
-This workflow drafts a reply, then waits for a person before it sends it. The run is saved in SQLite, so another process can resume it:
-
-```python
-from aware import (
-    ActionPolicy,
-    ObjectiveSpec,
-    SQLiteRunStore,
-    Step,
-    WorkflowDefinition,
-    WorkflowRunner,
-    WorkflowTool,
-)
-
-
-def draft(state, key):
-    return {**state, "reply": f"Thank you, {state['customer']}."}
-
-
-def send(state, key):
-    # Pass the key to the real service, so that it can ignore a repeated request.
-    return {**state, "sent": True}
-
-
-runner = WorkflowRunner(
-    {
-        "draft": WorkflowTool("draft", draft),
-        "send": WorkflowTool("send", send, external_effect=True),
-    },
-    SQLiteRunStore("runs.sqlite3"),
-    definition=WorkflowDefinition(
-        "reply-v1",
-        (Step("write", "draft", "deliver"), Step("deliver", "send")),
-        start="write",
-        objective=ObjectiveSpec("reply-v1", {"names the customer": "names-customer-v1"}),
-    ),
-    policies={"send": ActionPolicy.APPROVAL},
-    rules={"names-customer-v1": lambda state, observations: state["customer"] in state["reply"]},
-)
-
-run = runner.start({"customer": "Ada"})
-print(run.status, run.pending_tool)  # awaiting_approval send
-
-run = runner.resume(run.run_id, approve=True)
-print(run.status, run.state["sent"])  # completed True
-print(run.acceptance.verdict)  # satisfied
+```text
+Parent agent     Decides which suggestions to keep
+├── Researcher   Searches a collection of Lean declarations
+├── Ranker       Selects and ranks ten candidates
+└── Critic       Checks candidate IDs and quoted passages
 ```
 
-### Match records
+From the repository root, run these commands in a Python 3.11+ virtual environment.
+The example uses a simulated model and needs no API key.
 
-Create a matching workflow from application scoring and eligibility functions:
-
-```python
-from aware.matching import MatchingWorkflow
-
-catalogue = {
-    "guide-1": {"title": "Bicycle repair", "tags": {"cycling", "repair"}},
-    "guide-2": {"title": "Garden tools", "tags": {"gardening"}},
-}
-query = {"id": "request-1", "tags": {"cycling", "repair"}}
-
-workflow = MatchingWorkflow.from_scorer(
-    query_id=lambda value: value["id"],
-    eligible=lambda request, key, item: bool(request["tags"] & item["tags"]),
-    score=lambda request, item: len(request["tags"] & item["tags"]),
-)
-result = workflow.run(catalogue, query)
-print(result.candidates.identities)  # ('guide-1',)
+```sh
+python -m pip install .
+python -m examples.theorem_agent.run team --offline --limit 1 --state-dir .aware
+python -m examples.theorem_agent.evaluate --state-dir .aware
 ```
 
-The matching workflow supports any number of ordered search, fusion, filter and rerank stages. Embedding and LLM API calls are injected as ordinary Python callbacks. The optional HTTP adapter uses OpenAI-compatible endpoints and SQLite-backed vector caching. It adds no runtime dependency.
+The first run prints `10 suggestions`. Repeat the team command to reuse the results
+saved in `.aware/`.
 
-## Try it on the maths dataset
+The evaluator reports `"acceptance": "satisfied"` when the team's checks pass.
+Precision and recall measure how well the suggestions match the proof's citations.
 
-The [Math Results Pilot](examples/math_results_pilot/README.md) holds 50 formal theorems and 882 Lean declarations. For each theorem, AWARE ranks the declarations, and the evaluation counts those that its proof really cites. You need [uv](https://docs.astral.sh/uv/) and [Git LFS](https://git-lfs.com/):
+## Build your own team
 
-```console
-git clone https://github.com/guibaure/aware.git
-cd aware
-git lfs pull
-uv sync
-```
+1. **Define each role** with `DelegationSpec`. Give each child an objective, context,
+   allowed operations and a budget for model calls.
+2. **Run the children** sequentially or in parallel with `schedule`. Each result
+   includes a verdict on whether the child met its objective.
+3. **Record the parent's decision** with `settle`. Specify which proposals the
+   parent accepts or disputes and why.
 
-Search the declarations for one theorem:
+See the [Python delegation example](docs/durable-execution.md#delegate-to-several-agents).
 
-```console
-uv run python -m examples.math_results_pilot.pilot --problem math-001 --top-k 5
-```
+## Guides and examples
 
-Evaluate the two lexical rankings, then the semantic and hybrid ones, on all 50 theorems. The second command reads the committed embeddings, so it calls no model:
+- [Run and resume single-agent or team workflows](docs/durable-execution.md)
+- [Require human approval for tool calls](docs/architecture.md#running-a-step)
+- [Connect a model to the theorem agent](examples/theorem_agent/README.md#plug-a-model-in)
+- [Match records](docs/matching-quickstart.md) and [combine search methods](docs/matching-workflows.md)
+- [Evaluate workflows and compare benchmarks](docs/testing-and-evaluation.md)
+- [Explore the architecture](docs/architecture.md) or [browse all examples](examples/README.md)
 
-```console
-uv run python -m examples.math_results_pilot.pilot
-uv run python -m examples.math_results_pilot.run_benchmark --offline
-```
+## Help and contributions
 
-These commands give the following results. Recall@K is the share of the cited declarations found in the first K, averaged over the theorems:
+[Open an issue](https://github.com/guibaure/aware/issues) for bugs or feature
+requests. [Report vulnerabilities privately](SECURITY.md).
 
-| Ranking | Recall@1 | Recall@10 | Recall@50 |
-| --- | ---: | ---: | ---: |
-| Shared identifiers | 12.22% | 25.36% | 32.45% |
-| IDF cosine | 12.61% | 28.81% | **41.38%** |
-| Semantic, with MiniLM embeddings | **12.98%** | 25.26% | 34.30% |
-| Hybrid, IDF and semantic fused | 12.72% | **29.96%** | 39.54% |
-| *Best possible ranking* | *16.53%* | *64.41%* | *89.01%* |
-
-No ranking can reach 100%, because a proof can cite more than K declarations: 12 theorems cite more than 50. On a machine with two CPUs, the hybrid run took 35.8 seconds when it had to embed the 836 texts, and 3.1 seconds with the cached embeddings. The [report](examples/math_results_pilot/results/performance.json) records the method, the model, the timings and a digest of each ranking.
-
-None of these rankings uses an LLM. The [theorem agent](examples/theorem_agent/README.md) puts one beside them: name a model in a `.env` file, compare its precision and recall with those above, and review each suggestion with its reason, its evidence and rule checks. Choosing from IDF's first 50 declarations, `gpt-6-luna` reaches a Recall@10 of 40.05%. Searching by itself, it reaches 37.34%.
-
-## Examples
-
-The [examples folder](examples/README.md) also holds a document review with simulated approval, a hybrid search and a casting benchmark.
-
-## Evaluation and benchmarking
-
-- Use `EvaluationCase`, evaluators and metrics for reference-based quality measurements.
-- Use `BenchmarkRunner` to compare configurations, persist case results and resume interrupted campaigns.
-- Use `compare_baseline`, `paired_comparison` and `validate_predeployment` to assess a candidate workflow.
-
-The complete [testing, benchmarking and evaluation guide](docs/testing-and-evaluation.md) explains the APIs and their limits.
-
-## Project documents
-
-- [Architecture](docs/architecture.md)
-- [Durable execution](docs/durable-execution.md)
-- [Testing, benchmarking and evaluation](docs/testing-and-evaluation.md)
-- [Matching workflows](docs/matching-workflows.md)
-- [Matching quick start](docs/matching-quickstart.md)
-- [Contributing](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md)
-- [Security policy](SECURITY.md)
-- [Changelog](CHANGELOG.md)
+[Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Changelog](CHANGELOG.md)
 
 ## Licence
 
-AWARE's library code uses the [MIT licence](LICENSE). The Math Results Pilot includes third-party source material with component-specific terms. See [the dataset card](examples/math_results_pilot/data/README.md) and `sources.json` before redistributing corpus files. The library licence does not relicense the dataset.
+The [MIT licence](LICENSE) covers the AWARE library. The
+[Math Results Pilot](examples/math_results_pilot/README.md) dataset has
+[separate licence terms](examples/math_results_pilot/data/README.md#licensing).
