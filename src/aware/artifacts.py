@@ -107,8 +107,9 @@ class Artifacts:
         if (
             row[1] is None
             and db.execute(
-                "select 1 from operations where run=? and json_extract(input,'$[1]')=1 "
-                "and instr(raw,?)",
+                "select 1 from operations o join attempts a on a.run=o.run and "
+                "a.location=o.location where o.run=? and json_extract(o.input,'$[1]')=1 "
+                "and instr(a.raw,?)",
                 (ref.owner, ref.sha256),
             ).fetchone()
         ):

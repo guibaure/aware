@@ -839,6 +839,39 @@ def test_decided_work_starts_if_the_constraints_still_allow_it(strict, work):
     assert carry_out(session, work, lambda op: OperationResult("done", {}))
 
 
+def test_a_call_does_not_outlive_its_withdrawn_decision(strict, monkeypatch):
+    """The run decides again between the moment a call is prepared and the moment it is sent."""
+    session = strict.open("p", CALM)
+    decide(session, "next", "policy", lambda _: (ASK,))
+    attempt = session._attempt
+
+    def withdraw_first(*arguments):
+        monkeypatch.setattr(session, "_attempt", attempt)
+        observe(session)
+        assert decide(session, "next", "policy", lambda _: (ASK, STOP)).action == "stop"
+        return attempt(*arguments)
+
+    monkeypatch.setattr(session, "_attempt", withdraw_first)
+    for _ in range(2):
+        with pytest.raises(StaleDecisionError, match="withdrawn"):
+            session.perform("ask", {}, pytest.fail, str, model=True)
+    assert (session.context().used, session.context().reserved) == (0, 0)
+
+
+def test_the_second_check_sees_the_objective_that_was_declared(tmp_path):
+    def declares_it(context, action):
+        specs = action.reserves.specs if action.reserves else ()
+        return not context.observations or all(s.objective.constraints for s in specs)
+
+    session = Journal(tmp_path / "db", {**RULES, "calm": declares_it}).open("p", CALM)
+    act = Action("act", "calm", reserves=Group("g", (CHILD,)))
+    decide(session, "next", "policy", lambda _: (act,))
+    observe(session)
+    assert not declares_it(session.context(), act)
+    with pytest.raises(StaleDecisionError):
+        schedule(session, "g", (CHILD,), pytest.fail)
+
+
 def test_a_group_that_started_is_not_refused_half_way(strict):
     session = strict.open("p", CALM)
     group = Group("g", (CHILD, CHILD))
@@ -871,7 +904,21 @@ def test_a_repetition_takes_inputs_but_no_reply_of_a_model(journal, tmp_path):
     child = child_session(run, key)
     given, drawn = files.put(key, b"extract"), files.put(key, b"drawing")
     child.perform("read", {}, lambda op: OperationResult(asdict(given), {}), dict)
-    child.perform("draw", {}, lambda op: OperationResult(asdict(drawn), {}), dict, model=True)
+    refused = files.put(key, b"refused")
+    replies = iter([asdict(refused), asdict(drawn)])
+
+    def draw(**options):
+        def check(raw):
+            if raw == asdict(refused):
+                raise ValueError("Draw it again")
+            return raw
+
+        ask = lambda op: OperationResult(next(replies), {})  # noqa: E731
+        return child.perform("draw", {}, ask, check, model=True, **options)
+
+    with pytest.raises(ValueError, match="again"):
+        draw()
+    draw(retry=True)
     finish(child, "answer")
     run.complete("done")
     linked = journal.fork("p", "linked", MANIFEST, reason="review")
@@ -879,7 +926,8 @@ def test_a_repetition_takes_inputs_but_no_reply_of_a_model(journal, tmp_path):
     for new in linked, repeat:
         assert files.read(new.key, files.adopt(new, given)) == b"extract"
     assert files.read("linked", files.adopt(linked, drawn)) == b"drawing"
-    with pytest.raises(PermissionError, match="repetition"):
-        files.adopt(repeat, drawn)
+    for reply in refused, drawn:
+        with pytest.raises(PermissionError, match="repetition"):
+            files.adopt(repeat, reply)
     with pytest.raises(PermissionError, match="belong"):
         files.adopt(repeat, files.put("other", b"private"))

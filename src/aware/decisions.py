@@ -175,9 +175,16 @@ def _commit(
                 refused,
                 current,
             )
+            # A child's manifest only keeps the objective that it has within its parent.
+            declared = [asdict(s.objective) for s in work.specs] if isinstance(work, Group) else []
             db.execute(
                 "insert into decisions values(?,?,?,?)",
-                (session.key, location, occurrence, encode(export(record))),
+                (
+                    session.key,
+                    location,
+                    occurrence,
+                    encode({**export(record), "objectives": declared}),
+                ),
             )
     return record
 
@@ -237,7 +244,7 @@ def _broken(session: Session, record: DecisionRecord) -> str | None:
     """Name the constraint that now refuses a decision whose work hasn't started."""
     with session.journal.transaction() as db:
         current = session.context()
-        work = _unstarted(db, session, record.reserved)
+        work = _unstarted(db, session, record)
         if work is None:
             return None
         cost = int(work.model) if isinstance(work, Intent) else calls(work.specs)
@@ -258,10 +265,10 @@ def _broken(session: Session, record: DecisionRecord) -> str | None:
 
 
 def _unstarted(
-    db: sqlite3.Connection, session: Session, reserved: tuple[str, ...]
+    db: sqlite3.Connection, session: Session, record: DecisionRecord
 ) -> Intent | Group | None:
     """Read back the work of a decision, or None if there is none or if it has started."""
-    for name in reserved[:1]:
+    for name in record.reserved[:1]:
         operation = db.execute(
             "select input from operations where run=? and location=? and attempt is null",
             (session.key, name),
@@ -275,18 +282,26 @@ def _unstarted(
             (session.key, session.key, name),
         ).fetchall()
         if rows and not any(row[3] or row[4] for row in rows):
-            return Group(rows[0][0], tuple(_spec(row[1], row[2]) for row in rows))
+            (declared,) = db.execute(
+                "select json_extract(data,'$.objectives') from decisions "
+                "where run=? and location=? order by rowid desc",
+                (session.key, record.location),
+            ).fetchone()
+            # A decision of an earlier version lacks them.
+            objectives = json.loads(declared) if declared else [None] * len(rows)
+            specs = (_spec(r[1], r[2], o) for r, o in zip(rows, objectives, strict=True))
+            return Group(rows[0][0], tuple(specs))
     return None
 
 
-def _spec(grant: int, manifest: str) -> DelegationSpec:
+def _spec(grant: int, manifest: str, objective: dict[str, Any] | None) -> DelegationSpec:
     child = ExecutionManifest.decode(manifest)
     return DelegationSpec(
         child.definition,
         child.settings["context"],
         tuple(child.settings["capabilities"]),
         BudgetGrant(grant),
-        child.objective,
+        ObjectiveSpec(**objective) if objective else child.objective,
         child.settings["output_contract"],
     )
 
@@ -352,6 +367,7 @@ def _saved(session: Session, location: str | None) -> tuple[DecisionRecord, ...]
     records = []
     for (data,) in rows:
         fields = json.loads(data)
+        fields.pop("objectives", None)
         context = fields["context"]
         fields["context"] = DecisionContext(
             **{

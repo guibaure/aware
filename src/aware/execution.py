@@ -846,7 +846,8 @@ class Session:
 
         Raises:
             OperationPendingError: If the executor deferred the reply and it hasn't arrived.
-            StaleDecisionError: If a constraint of the objective now refuses a decided operation.
+            StaleDecisionError: If a constraint of the objective now refuses a decided operation,
+                or if its decision was withdrawn.
             RuntimeError: If the outcome is unknown, a budget is used, or the session is stale.
         """
         payload = encode([inputs, model])
@@ -952,6 +953,15 @@ class Session:
                 from aware.decisions import recheck
 
                 recheck(self, location)
+            elif (
+                not n
+                and db.execute(
+                    "select 1 from decisions where run=? and exists "
+                    "(select 1 from json_each(data,'$.reserved') where value=?)",
+                    pair,
+                ).fetchone()
+            ):
+                raise StaleDecisionError(f"{location}: its decision was withdrawn")
             if model:
                 limit = self.settings["max_model_calls"]
                 if not reserved and sum(budget(db, self.key)) >= limit:
