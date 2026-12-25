@@ -20,10 +20,7 @@ from examples.theorem_agent import evaluate, rule, run
 from examples.theorem_agent.agent import (
     OBJECTIVE,
     RULES,
-    Series,
-    agent_tools,
     check,
-    make_runner,
     open_objections,
     qualify,
 )
@@ -294,7 +291,7 @@ def test_a_link_needs_the_series_that_it_replaces(command):
     options = ("team", "--offline", "--limit", 1, "--review", "off", "--state-dir", folder)
     with pytest.raises(SystemExit, match="No run belongs to team-typo"):
         execute(run, *options, "--after", "team-typo", "--reason", "Better")
-    execute(run, *options)
+    execute(run, *options, "--repetition", 1)
     execute(run, *options, "--repetition", 2)
     first, second = sorted(exports())
     # Both exist and neither replaced the other, so a link would rewrite their history.
@@ -327,9 +324,11 @@ def interrupt(*arguments, **options):
     raise KeyboardInterrupt
 
 
-def test_the_plain_run_exports_what_a_new_judgement_needs(pilot, tmp_path):
-    runner = make_runner(tmp_path, agent_tools(pilot, Placeholder(), "placeholder"))
-    run.run_series(pilot, Series("rerank-50", "placeholder"), 1, runner, tmp_path)
-    (file,) = (tmp_path / "runs").glob("*.jsonl")
+def test_the_plain_run_exports_what_a_new_judgement_needs(pilot, tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "RESULTS", tmp_path)
+    monkeypatch.setattr("examples.theorem_agent.durable.settings", lambda: {})
+    monkeypatch.setattr(sys, "argv", ["run", "rerank-50", "--limit", "1"])
+    run.main()
+    (file,) = (tmp_path / "placeholder/runs").glob("*.jsonl")
     row = json.loads(file.read_text())
     assert evaluate.acceptance(row).verdict == row["acceptance"]["verdict"] == "satisfied"
