@@ -197,8 +197,11 @@ expects if the run exists. A repeated request returns its first response.
 
 A worker registers its components by versioned name. A workflow calls one with
 `execute.using("name-v1")`. A missed heartbeat marks an operation as suspect, but
-never repeats it. A worker that has finished a call keeps trying to deliver the reply
-for about 30 seconds, so a quick restart of the coordinator doesn't lose it.
+never repeats it. An idle worker asks for work again every 30 seconds. If the coordinator
+is unreachable, a worker keeps trying for about 30 seconds, so a quick restart loses
+neither the worker nor a finished reply. A worker that the coordinator started itself takes
+no more work once that process has died. A worker whose assignment was lost on the way
+receives it again only if the run still waits for it.
 
 In remote mode the pilot hosts the coordinator. Configure AWARE_BIND, AWARE_PORT,
 AWARE_CERT and AWARE_KEY on that host. Supply a random AWARE_WORKER_TOKEN of at
@@ -230,7 +233,7 @@ uv run --isolated --no-project --with dist/*.whl python -I -c "import aware"
 | --- | --- | --- |
 | Operations | A stop after every commit of the single agent and of the team, a stale writer, lost, late and invalid replies, raised limits | No exactly-once execution if the provider doesn't deduplicate requests |
 | Reruns | A new run linked to a finished one, which can take over its artifacts with `Artifacts.adopt` | The artifacts of its children aren't covered |
-| Workers | Separate processes, TLS on loopback, repeated requests, a disconnected client, a coordinator killed during a call, a run cancelled before its call is assigned | One coordinator, without failover. Workers must be restarted after a long outage |
+| Workers | Separate processes, TLS on loopback, repeated requests, a disconnected client, a coordinator killed during a call, idle workers, a call cancelled, replaced or timed out before a worker receives it | One coordinator, without failover. Workers must be restarted after a long outage |
 | Agents | Ordered joins, failures, cancellation, output contracts, capabilities, resolutions, nested budgets | The grant of an existing child can't grow |
 | Matching | A stop after every commit, with the same results as a direct run for each outcome, and complete filter logs | Each run prepares its own catalogue |
 | Evaluation | A new score from saved outputs, separate repetitions | The scores of simulated models say nothing about LLM quality |

@@ -4,11 +4,12 @@ import json
 import time
 from collections.abc import Callable, Mapping
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from multiprocessing import parent_process
 from threading import Event, Thread
 from typing import Any
 from uuid import uuid4
 
-RECONNECT = (1, 2, 4, 8, 16)  # Seconds between two attempts to deliver a finished reply.
+RECONNECT = (1, 2, 4, 8, 16)  # Seconds between two attempts to ask for work or to deliver it.
 
 
 def request(
@@ -51,18 +52,40 @@ def work(
     *,
     once: bool = False,
     registry: Mapping[str, Callable[..., Any]] | None = None,
+    attached: bool = False,
 ) -> None:
-    """Poll without journal access. Only locally registered components may run."""
+    """Poll without journal access. Only locally registered components may run.
+
+    Returns when the coordinator stops, and raises if it stays unreachable. An attached worker
+    also returns when the process that started it has died, because its model may be obsolete.
+    """
+    parent = parent_process() if attached else None
     components = dict(registry) if registry is not None else {"chat-v1": model.chat}
     worker = uuid4().hex
 
     def send(path: str, body: dict[str, Any]) -> dict[str, Any]:
         return request(host, port, token, path, body)
 
+    def insist(path: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Wait for a coordinator that restarts. A reply may have been paid for."""
+        body = {"request_id": uuid4().hex, **body}
+        delays = iter(RECONNECT)
+        while path != "/assignment" or parent is None or parent.is_alive():
+            try:
+                return send(path, body)
+            except (HTTPException, OSError):
+                delay = next(delays, None)
+                if delay is None:
+                    raise
+                time.sleep(delay)
+        return {}
+
     while True:
-        job = send("/assignment", {"worker": worker, "components": list(components)})
+        job = insist("/assignment", {"worker": worker, "components": list(components)})
         if not job:
             return
+        if "idle" in job:
+            continue
         lease = {key: job[key] for key in ("attempt", "revision", "lease")}
         stop = Event()
 
@@ -82,14 +105,6 @@ def work(
         finally:
             stop.set()
             thread.join(2)
-        for delay in (*RECONNECT, None):
-            try:
-                send("/result", {**lease, **result})
-                break
-            except (HTTPException, OSError):
-                # The reply may have been paid for. Wait for the coordinator to restart.
-                if delay is None:
-                    raise
-                time.sleep(delay)
+        insist("/result", {**lease, **result})
         if once:
             return
