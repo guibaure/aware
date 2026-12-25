@@ -330,8 +330,9 @@ def settle(
 
     Raises:
         OperationPendingError: If the application hasn't decided yet.
-        ValueError: If a proposal is missing, repeated or unknown, if nothing justifies the
-            resolution, or if it names an unknown decision or observation.
+        ValueError: If a proposal is missing, repeated or unknown, if it is disputed without
+            evidence, if nothing justifies the resolution, or if it names an unknown decision or
+            observation.
     """
     children = sorted(child.run_id for child in joined.children)
     completed = {child.run_id for child in joined.children if child.status == "completed"}
@@ -346,6 +347,8 @@ def settle(
         named = [*raw["retained"], *(item["run_id"] for item in raw["disputed"])]
         if sorted(named) != children or not raw["justification"].strip():
             raise ValueError("Retain or dispute each proposal once, with a justification")
+        if not all(item.get("evidence") for item in raw["disputed"]):
+            raise ValueError("Give the evidence against each disputed proposal")
         if not completed.issuperset(raw["retained"]):
             raise ValueError("Cannot retain a child without a proposal")
         resolution = asdict(ResolutionResult(**raw))
@@ -379,7 +382,7 @@ def schedule(
     parent: Session,
     group: str,
     specs: tuple[DelegationSpec, ...],
-    run: Callable[[Session], Any],
+    run: Callable[[Session], Any] | Mapping[str, Callable[[Session], Any]],
     contracts: Contracts | None = None,
 ) -> JoinResult:
     """Run outstanding children under the parent's concurrency limit.
@@ -388,15 +391,27 @@ def schedule(
     that breaks its contract, interrupts the group, and the next call continues with the
     unfinished children.
 
+    Args:
+        parent: The run that delegates.
+        group: Stable name of this group.
+        specs: One specification per child.
+        run: Runs a child, or one function per target when the children have different roles.
+        contracts: Validators by contract name.
+
     Raises:
+        ValueError: If a target or an output contract isn't registered. Nothing is reserved.
         StaleDecisionError: If a constraint of the parent now refuses the decision that created
             the group, and no child of the group has started.
     """
     from aware.decisions import recheck
 
-    for spec in specs:
-        _validator(spec.output_contract, contracts)  # Before the children spend anything.
+    runners = run if isinstance(run, Mapping) else {spec.target: run for spec in specs}
+    for spec in specs:  # Before the children spend anything.
+        _validator(spec.output_contract, contracts)
+        if spec.target not in runners:
+            raise ValueError(f"Unregistered target: {spec.target}")
     keys = delegate(parent, group, specs)
+    targets = dict(zip(keys, (runners[spec.target] for spec in specs), strict=True))
 
     def dispatch(key: str) -> None:
         with parent.journal.transaction() as db:
@@ -430,7 +445,7 @@ def schedule(
                 parent.retry_pending,
             )
         try:
-            output = run(child)
+            output = targets[key](child)
         except ChildFailedError as exc:
             fail(child, str(exc) or "Unspecified failure")
         else:
