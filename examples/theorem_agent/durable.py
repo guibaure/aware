@@ -1,6 +1,7 @@
 """Run the pilot with durable operation boundaries."""
 
 import json
+import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict
@@ -23,6 +24,7 @@ from aware.execution import (
     OperationContext,
     OperationPendingError,
     OperationResult,
+    PendingOperation,
     Session,
     UncertainOperationError,
     digest,
@@ -45,12 +47,15 @@ from examples.theorem_agent.agent import (
     State,
     agent_tools,
     find,
+    interpret,
     open_objections,
     propose,
     qualify,
     shown,
 )
-from examples.theorem_agent.model import Placeholder, connect, settings
+from examples.theorem_agent.evaluate import held_out, summary
+from examples.theorem_agent.model import PLACEHOLDER, Placeholder, connect, settings
+from examples.theorem_agent.review import saved_decisions
 
 
 def exact_messages(messages: Any) -> Any:
@@ -83,31 +88,48 @@ def single(
     state = series.start_state(pilot, problem)
     step = 0
 
-    class Recorded:
-        def chat(self, model: str, messages: Any, **options: object) -> Any:
+    def request(op: OperationContext) -> OperationResult | PendingOperation:
+        try:
+            return executor(op)
+        except (RuntimeError, OSError) as error:
+            # Keep the diagnostic for the next command, without marking the call as answered.
+            session.record("error/" + op.attempt, str(error))
+            raise UncertainOperationError(str(error)) from error
+
+    tools = agent_tools(pilot)
+    while state["suggestions"] is None:
+        if state["call"]:
+            tool = state["call"]["tool"]
+
+            def apply(op: OperationContext, name: str = tool) -> OperationResult:
+                return OperationResult(tools[name](op.inputs), {})
+
+            state = session.perform(f"{step}/{tool}", state, apply, lambda output: output)
+        else:
+            tool = "chat"
+            location = f"{step}/chat"
             job = {
-                "model": model,
-                "messages": exact_messages(messages),
+                "model": series.model,
+                "messages": exact_messages(state["messages"]),
                 "max_completion_tokens": session.settings["max_completion_tokens"],
             }
 
-            def readable(raw: Any) -> Any:
-                content(raw)
-                return raw
+            def read(raw: Any, previous: State = state) -> State:
+                return interpret(previous, content(raw), raw.get("usage") or {})
 
-            return session.perform(f"{step}/chat", job, executor, readable, model=True)
-
-    tools = agent_tools(pilot, Recorded(), series.model)
-    while state["suggestions"] is None:
-        tool = state["call"]["tool"] if state["call"] else "ask_model"
-        if tool == "ask_model":
-            state = tools[tool].run(state, str(step))
-        else:
-
-            def apply(op: OperationContext, name: str = tool) -> OperationResult:
-                return OperationResult(tools[name].run(op.inputs, op.attempt), {})
-
-            state = session.perform(f"{step}/{tool}", state, apply, lambda output: output)
+            try:
+                state = session.perform(location, job, request, read, model=True)
+            except UncertainOperationError as error:
+                with session.journal.transaction() as db:
+                    saved = db.execute(
+                        "select e.output from operations o join operations e "
+                        "on e.run=o.run and e.location='error/' || o.attempt "
+                        "where o.run=? and o.location=?",
+                        (session.key, location),
+                    ).fetchone()
+                if saved:
+                    raise UncertainOperationError(json.loads(saved[0])) from error
+                raise
         step += 1
     observe_checks(session, state["suggestions"], f"{step - 1}/{tool}")
     resolve(session, 0, state, None)
@@ -289,17 +311,10 @@ def team(pilot: Pilot, problem: str, session: Session, executor: Executor) -> St
     )
 
     def rank(raw: Any) -> State:
-        content(raw)
-
-        class Replay:
-            def chat(self, model: str, messages: Any, **options: object) -> Any:
-                return raw
-
-        tools = agent_tools(pilot, Replay(), series.model)
-        answer = tools["ask_model"].run(state, "ranker")
+        answer = interpret(state, content(raw), raw.get("usage") or {})
         if not answer["call"]:
             raise ValueError("Invalid ranker reply")
-        result = tools["submit"].run(answer, "ranker")
+        result = agent_tools(pilot)["submit"](answer)
         if result["suggestions"] is None:
             raise ValueError("Invalid selection")
         return result
@@ -464,10 +479,10 @@ def run(
     approaches: list[str],
     limit: int | None,
     offline: bool,
-    review: str,
-    repetition: str,
+    review: str | None,
+    repetition: str | None,
     retry: bool = False,
-    dispute: str = "partial",
+    dispute: str | None = None,
     after: tuple[str, str] | None = None,
 ) -> None:
     """Run approaches and export their rows.
@@ -480,19 +495,43 @@ def run(
     model, name = (
         (Placeholder(), "placeholder") if offline else connect(chosen, timeout=options["timeout"])
     )
+    origins = {
+        **origins,
+        "review": "cli" if review is not None else "default",
+        "repetition": "cli" if repetition is not None else "default",
+        "dispute": "cli" if dispute is not None else "default",
+        "simulation": "cli" if offline else "default",
+        "provider": "default",
+    }
+    if isinstance(model, Placeholder):
+        origins["model"] = origins["simulation"]
+    else:
+        if origins["model"] == "default":
+            origins["model"] = "environment" if "AGENT_MODEL" in os.environ else ".env"
+        origins["provider"] = "environment" if "MODEL_BASE_URL" in os.environ else ".env"
+    review = review or "manual"
+    repetition = repetition or "1"
     options = {
         **options,
         "model": name,
         "provider": digest(chosen.get("MODEL_BASE_URL", "")),
         "review": review,
         "repetition": repetition,
-        "dispute": dispute,
+        "dispute": dispute or "partial",
         "simulation": isinstance(model, Placeholder),
     }
-    root = Path(options["state_dir"])
+    # The folder isn't part of the configuration, so a moved checkout finds its saved runs.
+    root = Path(options.pop("state_dir"))
+    del origins["state_dir"]
     root.mkdir(parents=True, exist_ok=True)
     journal = Journal(root / "operations.sqlite3", RULES)
     pilot = load_pilot(DATA)
+    folder = root / PLACEHOLDER if options["simulation"] else root
+    directory = folder / "runs"
+    directory.mkdir(parents=True, exist_ok=True)
+    decisions = saved_decisions(journal, folder)
+    if "agent-with-decisions" in approaches and not decisions:
+        raise ValueError("no decision is recorded yet; review some suggestions first")
 
     def embedded(op: OperationContext) -> OperationResult:
         raw = model.chat(**op.inputs)
@@ -510,15 +549,15 @@ def run(
         transport as execute,
     ):
         for approach in approaches:
-            series = Series(approach, name)
+            series = Series(
+                approach, name, tuple(decisions) if approach == "agent-with-decisions" else ()
+            )
             definition = digest([approach, series.version, pilot.manifest, "pilot-v3"])
             manifest = ExecutionManifest(definition, options, origins, OBJECTIVE)
-            label = f"{approach}-{digest(asdict(manifest))[:16]}"
-            directory = root / ("placeholder" if options["simulation"] else "model") / "runs"
-            directory.mkdir(parents=True, exist_ok=True)
-            file = directory / f"{label}.jsonl"
+            version = digest(asdict(manifest))[:16]
+            label = f"{approach}-{version}"
+            file = directory / f"{series.label}-{version}.jsonl"
             rows: list[str] = []
-            from examples.theorem_agent.evaluate import held_out
 
             held = held_out(pilot)
             for problem in sorted(pilot.problems, key=lambda q: q in held):
@@ -552,8 +591,9 @@ def run(
                         "Then repeat the same command."
                     ) from error
                 except (RuntimeError, ValueError, KeyError, OSError) as error:
+                    status = " as uncertain" if isinstance(error, UncertainOperationError) else ""
                     raise SystemExit(
-                        f"{key} stopped: {type(error).__name__}: {error}\n"
+                        f"{key} stopped{status}: {type(error).__name__}: {error}\n"
                         "The saved work is kept. The same command continues it.\n"
                         "Add --retry-uncertain to repeat a call that was lost or gave an invalid "
                         "reply. A provider may bill both.\n"
@@ -564,16 +604,9 @@ def run(
                     "run_id": key,
                     "problem_id": problem,
                     "model": name,
-                    "version": label.split("-")[-1],
+                    "version": version,
                     "configuration": digest(
-                        [
-                            definition,
-                            {
-                                k: v
-                                for k, v in options.items()
-                                if k not in {"repetition", "state_dir"}
-                            },
-                        ]
+                        [definition, {k: v for k, v in options.items() if k != "repetition"}]
                     ),
                     "repetition": repetition,
                     "accounting": session.usage(),
@@ -599,3 +632,24 @@ def run(
             temp.write_text("".join(line + "\n" for line in rows), encoding="utf8")
             temp.replace(file)
             print(file)
+            usage = [json.loads(line)["usage"] for line in rows]
+            read = sum(item["prompt_tokens"] for item in usage)
+            written = sum(item["completion_tokens"] for item in usage)
+            if read or written:
+                print(
+                    f"  {read:,} tokens read and {written:,} written for {len(rows)} theorems",
+                    end="",
+                )
+                share = len(pilot.problems) / len(rows)
+                print(
+                    f": about {read * share:,.0f} and {written * share:,.0f} for all."
+                    if share > 1
+                    else "."
+                )
+    if options["simulation"]:
+        print(
+            "\nNo model is set, so a placeholder answered. Its suggestions only serve to try the"
+            "\nreview page. To plug a model in, copy .env.example to .env and fill it in."
+        )
+    else:
+        print("\n" + summary(pilot, folder))
