@@ -337,3 +337,47 @@ def test_an_opaque_stage_is_one_call(tmp_path, opaque):
     session, _ = run("job", {"queries": ["pear"]})
     assert sent == ["request"]
     assert session.usage()["calls"] == session.context().used == 1
+
+
+@pytest.mark.parametrize(
+    ("rows", "error"),
+    [
+        ([("a", "retained"), ("b", "retained")], "Incomplete"),
+        ([("a", "retained"), ("b", "retained"), ("unknown", "retained")], "Incomplete"),
+        ([("a", "retained"), ("b", "retained"), ("b", "retained")], "Incomplete"),
+        ([("b", "retained"), ("a", "retained"), ("c", "retained")], "reordered"),
+        ([("a", "retained"), ("b", "retained"), ("c", "dropped")], "Invalid decision"),
+        ([("a", "retained"), ("b", "retained"), ("c", "excluded")], "Nothing supports"),
+    ],
+)
+def test_a_filter_accounts_for_every_candidate(rows, error):
+    from aware.matching import Decision, FilterResult
+
+    batch = CandidateBatch(tuple(map(Candidate, "abc")))
+    log = FilterResult(tuple(Decision(key, verdict, "rule", "read") for key, verdict in rows))
+    with pytest.raises(ValueError, match=error):
+        log.apply(batch, indeterminate="retain")
+
+
+@pytest.mark.parametrize("evidence", ["text", ("",), (1,)])
+def test_evidence_must_be_references(evidence):
+    from aware.matching import Decision, FilterResult
+
+    log = FilterResult((Decision("a", "excluded", "rule", "read", evidence),))
+    with pytest.raises(ValueError, match="Invalid evidence"):
+        log.apply(CandidateBatch((Candidate("a"),)), indeterminate="retain")
+
+
+@pytest.mark.parametrize(("policy", "kept"), [("retain", ("a", "c")), ("exclude", ("a",))])
+def test_a_filter_keeps_why_it_excluded_or_doubted_a_candidate(policy, kept):
+    from aware.matching import Decision, FilterResult
+
+    decisions = (
+        Decision("a", "retained", "same-part", "same reference", ("extraction:1",)),
+        Decision("b", "excluded", "same-part", "another reference", ("extraction:2",)),
+        Decision("c", "indeterminate", "same-part", "nothing was extracted"),
+    )
+    batch = CandidateBatch(tuple(map(Candidate, "abc")))
+    result = FilterResult(decisions).apply(batch, indeterminate=policy)
+    assert result.identities == kept
+    assert result.decisions == decisions

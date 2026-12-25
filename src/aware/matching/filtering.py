@@ -15,7 +15,17 @@ class FilterResult:
     decisions: tuple[Decision, ...]
 
     def apply(self, batch: CandidateBatch, *, indeterminate: str) -> CandidateBatch:
-        """Select candidates, and add these decisions to those of earlier filters."""
+        """Select candidates, and add these decisions to those of earlier filters.
+
+        Args:
+            batch: The candidates that were judged.
+            indeterminate: What to do without enough evidence: "retain", "exclude" or "pause".
+
+        Raises:
+            DecisionRequiredError: If a candidate is indeterminate and the filter must pause.
+            ValueError: If a decision is missing, repeated, out of order or about an unknown
+                candidate, or if it lacks a rule, a reason or, for an exclusion, evidence.
+        """
         if indeterminate not in ("retain", "exclude", "pause"):
             raise ValueError("Declare indeterminate policy")
         if tuple(d.identity for d in self.decisions) != batch.identities:
@@ -28,6 +38,12 @@ class FilterResult:
                 or d.verdict not in ("retained", "excluded", "indeterminate")
             ):
                 raise ValueError("Invalid decision")
+            if isinstance(d.evidence, str) or any(
+                not isinstance(item, str) or not item.strip() for item in d.evidence
+            ):
+                raise ValueError(f"Invalid evidence reference for {d.identity}")
+            if d.verdict == "excluded" and not d.evidence:
+                raise ValueError(f"Nothing supports the exclusion of {d.identity}")
             if d.verdict == "indeterminate" and indeterminate == "pause":
                 raise DecisionRequiredError(f"{d.rule}: {d.identity}")
             if d.verdict == "retained" or (
