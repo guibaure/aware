@@ -287,3 +287,68 @@ def test_final_runs_cannot_be_retried(tmp_path, resolution):
     for result in (completed, forbidden, rejected):
         with pytest.raises(ValueError, match="not waiting"):
             runner.resume(result.run_id, resolution=resolution)
+
+
+def test_durable_driver_and_approval(tmp_path):
+    from aware import ExecutionManifest, Journal
+    from aware.config import resolve
+
+    cfg, origins = resolve({"max_steps": 120, "max_model_calls": 60}, {}, tmp_path / "none")
+    journal = Journal(tmp_path / "operations")
+    manifest = ExecutionManifest("loop", cfg, origins)
+    store = SQLiteRunStore(tmp_path / "states")
+    calls = []
+
+    class Driver:
+        identity = "loop"
+
+        def choose(self, state, tools):
+            calls.append(state)
+            return "next" if state < 40 else None
+
+    def runner():
+        return WorkflowRunner(
+            {"next": WorkflowTool("next", lambda state, key: state + 1)},
+            store,
+            session=journal.open("loop", manifest),
+            driver=Driver(),
+            model_driver=True,
+            policies={"next": ActionPolicy.APPROVAL},
+        )
+
+    result = runner().start(0)
+    for _ in range(40):
+        assert result.status == "awaiting_approval"
+        result = runner().resume("loop", approve=True)
+    assert result.state == 40
+    assert result.status == "completed"
+    assert calls == list(range(41))
+    with journal.transaction() as db:
+        assert db.execute("select calls from runs").fetchone() == (41,)
+
+
+def test_durable_runner_retry(tmp_path):
+    from aware import ExecutionManifest, Journal
+    from aware.config import resolve
+
+    cfg, origins = resolve({"approval_policy": "automatic"}, {}, tmp_path / "none")
+    session = Journal(tmp_path / "ops").open("test", ExecutionManifest("v1", cfg, origins))
+    calls = []
+
+    def invoke(state, key):
+        calls.append(key)
+        if len(calls) == 1:
+            raise TimeoutError
+        return state + 1
+
+    runner = WorkflowRunner(
+        {"increment": WorkflowTool("increment", invoke, external_effect=True)},
+        SQLiteRunStore(tmp_path / "state"),
+        definition=_definition(),
+        session=session,
+        model_tools=("increment",),
+        policies={"increment": ActionPolicy.APPROVAL},
+    )
+    assert runner.start(0).status == "uncertain"
+    assert runner.resume("test", resolution="retry").state == 2
+    assert calls[0] == calls[1] != calls[2]

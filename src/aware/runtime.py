@@ -17,6 +17,7 @@ from aware.contracts import (
     WorkflowDefinition,
     WorkflowTool,
 )
+from aware.execution import OperationContext, OperationResult, Session
 from aware.policies import ActionPolicy
 from aware.storage import JsonCodec, RunRecord, RunStore, WorkflowCodec
 
@@ -62,10 +63,26 @@ class WorkflowRunner(Generic[State]):
         driver: AgentDriver[State] | None = None,
         policies: Mapping[str, ActionPolicy | Callable[[State], ActionPolicy]] | None = None,
         codec: WorkflowCodec[State] | None = None,
-        max_steps: int = 32,
+        max_steps: int | None = None,
+        session: Session | None = None,
+        model_tools: tuple[str, ...] = (),
+        model_driver: bool = False,
     ):
         if (definition is None) == (driver is None):
             raise ValueError("provide either a workflow definition or an agent driver")
+        if session is not None:
+            if max_steps is not None and max_steps != session.settings["max_steps"]:
+                raise ValueError("Step budget differs from manifest")
+            max_steps = session.settings["max_steps"]
+        if max_steps is None:
+            max_steps = 32
+        if not set(model_tools) <= tools.keys() or (
+            (model_tools or model_driver) and session is None
+        ):
+            raise ValueError("Model accounting requires registered tools and a session")
+        self.session = session
+        self.model_tools = model_tools
+        self.model_driver = model_driver
         if max_steps <= 0:
             raise ValueError("max_steps must be positive")
         if any(name != tool.name for name, tool in tools.items()):
@@ -97,6 +114,10 @@ class WorkflowRunner(Generic[State]):
         Returns:
             The state of the run when it stopped.
         """
+        if self.session:
+            if run_id is not None and run_id != self.session.key:
+                raise ValueError("Session run ID mismatch")
+            run_id = self.session.key
         row: RunRecord = {
             "run_id": run_id or uuid.uuid4().hex,
             "workflow_id": self.identity,
@@ -140,6 +161,8 @@ class WorkflowRunner(Generic[State]):
             ValueError: If the run belongs to another workflow, or if the answer does not fit
                 its status.
         """
+        if self.session and run_id != self.session.key:
+            raise ValueError("Session run ID mismatch")
         row = self.store.load(run_id)
         if row["workflow_id"] != self.identity:
             raise ValueError("run belongs to a different workflow")
@@ -185,9 +208,9 @@ class WorkflowRunner(Generic[State]):
             raise ValueError("run is not waiting for approval or resolution")
         if row["status"] != "ready":
             return self._result(row)
-        return self._advance(row)
+        return self._advance(row, retry=resolution == "retry")
 
-    def _advance(self, row: RunRecord) -> RunResult[State]:
+    def _advance(self, row: RunRecord, *, retry: bool = False) -> RunResult[State]:
         while True:
             if self.definition:
                 current = row["next_step"]
@@ -201,9 +224,7 @@ class WorkflowRunner(Generic[State]):
                 tool_name = row["pending_tool"]
             else:
                 try:
-                    tool_name = cast(AgentDriver[State], self.driver).choose(
-                        self.codec.decode(row["state"]), tuple(self.tools)
-                    )
+                    tool_name = self._choose(row, retry)
                 except Exception as exc:
                     _set(row, status="failed", error=f"driver: {exc}")
                     self.store.save(row)
@@ -253,7 +274,8 @@ class WorkflowRunner(Generic[State]):
                 _set(row, status="uncertain", pending_tool=tool_name)
                 self.store.save(row, event=(tool_name, "effect_started"))
             try:
-                state = tool.run(self.codec.decode(row["state"]), key)
+                state = self._invoke(row, tool, key, retry)
+                retry = False
             except Exception as exc:
                 _set(
                     row,
@@ -277,11 +299,57 @@ class WorkflowRunner(Generic[State]):
             if row["status"] == "completed":
                 return self._result(row)
 
+    def _choose(self, row: RunRecord, retry: bool) -> str | None:
+        driver = cast(AgentDriver[State], self.driver)
+        if self.session is None:
+            return driver.choose(self.codec.decode(row["state"]), tuple(self.tools))
+
+        def choose(op: OperationContext) -> OperationResult:
+            return OperationResult(
+                driver.choose(self.codec.decode(op.inputs["state"]), tuple(op.inputs["tools"])), {}
+            )
+
+        return cast(
+            str | None,
+            self.session.perform(
+                f"driver/{row['step_count']}",
+                {"state": row["state"], "tools": list(self.tools), "identity": self.identity},
+                choose,
+                lambda value: value,
+                model=self.model_driver,
+                retry=retry,
+            ),
+        )
+
+    def _invoke(self, row: RunRecord, tool: WorkflowTool[State], key: str, retry: bool) -> State:
+        if self.session is None:
+            return tool.run(self.codec.decode(row["state"]), key)
+
+        def invoke(op: OperationContext) -> OperationResult:
+            state = tool.run(self.codec.decode(op.inputs["state"]), key)
+            return OperationResult(self.codec.encode(state), {})
+
+        return self.codec.decode(
+            self.session.perform(
+                f"tool/{row['step_count']}/{tool.name}",
+                {"state": row["state"], "key": key, "identity": self.identity},
+                invoke,
+                lambda value: value,
+                model=tool.name in self.model_tools,
+                retry=retry,
+            )
+        )
+
     def _policy(self, tool: WorkflowTool[State], row: RunRecord) -> ActionPolicy:
         rule = self.policies.get(tool.name)
         if rule is None:
             return ActionPolicy.FORBIDDEN if tool.external_effect else ActionPolicy.AUTOMATIC
-        return ActionPolicy(rule(self.codec.decode(row["state"]))) if callable(rule) else rule
+        policy = ActionPolicy(rule(self.codec.decode(row["state"]))) if callable(rule) else rule
+        if self.session and policy == ActionPolicy.APPROVAL:
+            mode = self.session.settings["approval_policy"]
+            if mode != "manual":
+                return ActionPolicy(mode)
+        return policy
 
     def _branch(self, row: RunRecord, step: CompiledBranch[State]) -> None:
         row["step_count"] += 1
