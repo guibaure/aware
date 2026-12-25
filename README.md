@@ -5,7 +5,7 @@
 [![MIT licence](https://img.shields.io/badge/licence-MIT-green.svg)](LICENSE)
 
 AWARE (Agentic Workflow Automation, Recovery & Evaluation) is a Python library for
-**hierarchical multi-agent workflows**.
+**hierarchical multiagentic workflows**.
 
 A parent agent assigns tasks to child agents and reviews their results. Children
 inherit their parent's constraints and can delegate further, up to a depth you set.
