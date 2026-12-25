@@ -144,7 +144,12 @@ operation is replayed if that store failed before recording the transition.
 
 Use `aware.prompts.generate_prompt` to persist a generated definition. Its executor
 must return the definition as a JSON object. The renderer checks roles, fragments
-and variable types. Applications validate the meaning of the output.
+and variable types. It doesn't check that `schema` is a valid JSON Schema. To refuse a
+definition before it is published, pass a `check` that raises, such as a full validator.
+
+If a run stops as `uncertain` and you know that the effect took place, resume it with
+`resolution="completed"` and the resulting state. The journal then records the outcome too. A
+step that saves its own operations needs `Session.reconcile` for each of them, then a retry.
 
 ### Delegate to several agents
 
@@ -184,9 +189,14 @@ assert len(decision.disputed) == 1
 assert joined.children[0].acceptance.verdict == "satisfied"
 ```
 
-Each child has its own objective, and inherits the constraints of its parent. Its result carries
-a status, a verdict and the identities of its observations, which the parent can read once the
-child is closed.
+When the children have different roles, pass `schedule` one function per target, such as
+`{"reader-v1": work, "critic-v1": check}`. It refuses an unknown target before it reserves
+anything.
+
+Each child has its own objective, and inherits the constraints of its parent. It also inherits
+the deadline and the [execution settings](../src/aware/config.py), but no other setting: pass
+the rest in `inputs`. Its result carries a status, a verdict and the identities of its
+observations, which the parent can read once the child is closed.
 
 A child's operations can use only the capabilities granted to it: "model" for calls
 that count against the budget, "local" for the others. To check outputs, name an
@@ -196,8 +206,8 @@ output to publish, or raises and leaves the child open. An unregistered name sto
 group before any child runs.
 
 A `ChildFailedError` closes its child with a diagnostic. Any other exception
-interrupts the group. `settle` saves one resolution, which must retain or dispute
-every proposal. For an arbiter, delegate its opinion first, then read it in the
+interrupts the group. `settle` saves one resolution, which must retain every proposal, or
+dispute it with evidence. For an arbiter, delegate its opinion first, then read it in the
 resolver. A resolver that returns None waits for the application, which passes its
 decision to `Session.reconcile`.
 
@@ -256,6 +266,11 @@ let a model propose, call `Session.perform` first and read its saved reply in th
 asked again. Waiting, abstaining and stopping are actions too. A decision with `wait=True` is made
 again once its context has changed. `decision_history` returns every decision with its context.
 
+The constraints are checked again just before the reserved work starts. If one now refuses it,
+because of a new observation for example, nothing is sent and `StaleDecisionError` is raised. Call
+`decide` again with the same location: it withdraws that work and saves a new decision. A new
+group of children then needs another name.
+
 Add `deadline`, in seconds since the epoch, to the settings of the manifest. After it, no decision
 can start work and no model call can be sent, but the run can still save a decision to stop and
 complete with what it has. A call that was already sent isn't interrupted.
@@ -279,11 +294,12 @@ so the limit of the new run also covers the calls already sent, including the un
 The new run starts without results. `Session.adopt` reuses an observation of the first run, and
 `Artifacts.adopt` an artifact, if you state what it depends on, such as
 `depends=("definition", "model")`. They refuse it if a dependency has changed, or if you state none
-and the runs differ. For a run that a client started, "input" names its input.
+and the runs differ. For a run that a client started, "input" names its input. The artifacts of
+the children of the first run can be adopted in the same way.
 
 `Session.rerun` is different: it repeats a completed run with the same manifest and a budget of its
-own. It can't adopt observations, so that independent repetitions stay independent. It can adopt
-artifacts: use that for inputs, never for the reply of a model.
+own. Independent repetitions must stay independent, so it can't adopt observations, nor an artifact
+that the reply of a model refers to. It can adopt the other artifacts, such as inputs.
 
 ### Match and filter records
 
@@ -293,6 +309,9 @@ definition, tools and codec together. Catalogue and batch preparation, each quer
 and each retrieval, fusion, filter and reranking stage have their own checkpoint.
 An opaque component is one checkpoint. List it in `model_stages` if it makes one
 billable call per invocation.
+
+A prepared catalogue or batch is saved once in the journal. Every query and run with the same
+workflow, records and exclusions reuses it. If a model contributed to it, only its own run does.
 
 With the same model replies, a resumed run gives the same results as a direct one,
 including rejections, abstentions and errors. The semantic stage saves the list of
@@ -304,7 +323,8 @@ object, fails the query in a direct run and pauses a durable one.
 
 For filters, `require_representation` rejects missing or null data and accepts an
 empty extraction. Supply a decision for every input ID in order, and choose retain,
-exclude or pause for uncertainty. `CandidateBatch.decisions` keeps the log of every
+exclude or pause for uncertainty. An exclusion must cite its `evidence`. Without any, answer
+"indeterminate". `CandidateBatch.decisions` keeps the log of every
 filter, including the decisions about excluded candidates. In a durable run, `pause`
 stops the runner before the ranking is saved. Record the decision, then resume with
 `resolution="retry"`. In a direct run, the query fails with `DecisionRequiredError`.
@@ -325,7 +345,7 @@ response.
 
 | Command | Effect |
 | --- | --- |
-| `/start` | Start a registered workflow. With `replaces` and `reason`, link it to the run that it replaces |
+| `/start` | Start a registered workflow. With `replaces`, `reason` and the `revision` of that run, link it to the run that it replaces |
 | `/status` | Return the status, the reason for a pause, the output, the verdict and pending operations |
 | `/resume`, `/retry` | Continue, with or without permission to repeat a lost call |
 | `/reconcile` | Accept a saved receipt, or a `raw` reply with its `evidence`. Set `operation_run` for a child |
@@ -333,7 +353,10 @@ response.
 | `/artifacts/put`, `/artifacts/read` | Store or read verified bytes of the run |
 
 A worker registers its components by versioned name. A workflow calls one with
-`execute.using("name-v1")`. A missed heartbeat marks an operation as suspect, but
+`execute.using("name-v1")`. To exchange files with the coordinator, register
+`aware.worker.WithArtifacts(component)`. The component also receives `artifacts`, whose `read`
+and `put` reach the artifacts of its run until it replies. A request can hold 8 MiB, so an
+artifact about 6 MB. A missed heartbeat marks an operation as suspect, but
 never repeats it. An idle worker asks for work again every 30 seconds. If the coordinator
 is unreachable, a worker keeps trying for about 30 seconds, so a quick restart loses
 neither the worker nor a finished reply. A worker that the coordinator started itself takes
@@ -369,12 +392,12 @@ uv run --isolated --no-project --with dist/*.whl python -I -c "import aware"
 | Area | Tested behaviour | Limits |
 | --- | --- | --- |
 | Operations | A stop after every commit of the single agent and of the team, a stale writer, lost, late and invalid replies, raised limits | No exactly-once execution if the provider doesn't deduplicate requests |
-| Decisions | Stale contexts, forbidden evidence, concurrent decisions, a stop between a decision and its call, and the budget of the reserved call | Rules are application code: they run inside the transaction and must be quick and free of side effects |
+| Decisions | Stale contexts, forbidden evidence, concurrent decisions, a constraint broken before the work starts, a stop between a decision and its call, and the budget of the reserved call | Rules are application code: they run inside the transaction and must be quick and free of side effects |
 | Linked runs | Origin and reason, one budget across several links, uncertain calls, reuse by stated dependency | The engine compares the stated dependencies. It can't tell whether one is missing |
-| Reruns | A repetition of a completed run, which can take over its artifacts with `Artifacts.adopt` | The artifacts of its children aren't covered |
-| Workers | Separate processes, TLS on loopback, repeated requests, a disconnected client, a coordinator killed during a call, idle workers, a call cancelled, replaced or timed out before a worker receives it | One coordinator, without failover. Workers must be restarted after a long outage |
+| Reruns | A repetition of a completed run, which can take over its artifacts and those of its children | An artifact is recognised as a model's reply by its digest in that reply. A copy that a later step makes isn't |
+| Workers | Separate processes, TLS on loopback, artifacts, repeated requests, a disconnected client, a coordinator killed during a call, idle workers, a call cancelled, replaced or timed out before a worker receives it | One coordinator, without failover. Workers must be restarted after a long outage |
 | Agents | Ordered joins, failures, cancellation, output contracts, capabilities, resolutions, nested budgets | The grant of an existing child can't grow |
-| Matching | A stop after every commit, with the same results as a direct run for each outcome, and complete filter logs | Each run prepares its own catalogue |
+| Matching | A stop after every commit, with the same results as a direct run for each outcome, and complete filter logs | Shared preparations stay in the journal until you delete it |
 | Evaluation | A new score from saved outputs, separate repetitions | The scores of simulated models say nothing about LLM quality |
 | Isolation | Network, host files, secrets, endless output, CPU, memory and process limits, with runsc run as root | CI skips this test, because its runners don't have runsc |
 
