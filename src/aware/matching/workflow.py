@@ -24,6 +24,7 @@ from aware.matching.eligibility import run_excluding
 from aware.matching.engine import ComponentRegistry, Pipeline
 from aware.matching.lexical import Method, lexical_pipeline
 from aware.matching.preparation import BuilderPreparation
+from aware.matching.transitions import RecoveryError, checkpoint
 
 Record = TypeVar("Record")
 
@@ -145,7 +146,7 @@ class _Stages:
         name = "initial"
         try:
             if self.base:
-                current = self.base.retriever.retrieve(query, catalogue)
+                current = checkpoint("initial", self.base.retriever.retrieve, query, catalogue)
                 record(name, current)
                 trace.extend(
                     StageSnapshot(f"initial.{s.path}", s.outcome, s.candidate_ids)
@@ -159,8 +160,10 @@ class _Stages:
                     MappingProxyType(outputs.copy()),
                     query.query_id,
                 )
-                current = fn(context)
+                current = checkpoint(name, fn, context)
                 record(name, current)
+        except RecoveryError:
+            raise
         except Exception as exc:
             trace.append(StageSnapshot(name, StageOutcome.FAILED, None))
             raise StageTraceError(f"{name}: {type(exc).__name__}", trace) from exc

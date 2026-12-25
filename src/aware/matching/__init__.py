@@ -19,12 +19,15 @@ from aware.matching.contracts import (
     StageSnapshot,
 )
 from aware.matching.engine import ComponentRegistry, Pipeline
+from aware.matching.execution import compile_matching_workflow
+from aware.matching.filtering import Decision, FilterResult, filter_stage, require_representation
 from aware.matching.preparation import (
     BuilderPreparation,
     PreparedRepresentation,
     RepresentationBuilder,
 )
 from aware.matching.retrieval import FusionRetriever, RefinedRetriever
+from aware.matching.transitions import model_call
 from aware.matching.workflow import (
     MatchContext,
     MatchingWorkflow,
@@ -42,6 +45,8 @@ __all__ = [
     "ComponentRegistry",
     "ComponentRequirements",
     "ComponentSelection",
+    "Decision",
+    "FilterResult",
     "FusionRetriever",
     "MatchContext",
     "MatchResult",
@@ -62,8 +67,12 @@ __all__ = [
     "RerankResult",
     "StageOutcome",
     "StageSnapshot",
+    "compile_matching_workflow",
+    "filter_stage",
     "index_records",
+    "model_call",
     "reciprocal_rank_fusion",
+    "require_representation",
     "rerank_stage",
     "scoring_stage",
 ]

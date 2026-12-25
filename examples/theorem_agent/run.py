@@ -108,6 +108,8 @@ def main() -> None:
     args = parser.parse_args()
     if unknown := set(args.approaches) - set(APPROACHES):
         parser.error(f"unknown approach {', '.join(sorted(unknown))}; choose among {names}")
+    if not args.repetition.strip():
+        parser.error("--repetition must not be empty")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     from examples.theorem_agent import durable

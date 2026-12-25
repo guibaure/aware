@@ -4,19 +4,20 @@ from collections.abc import Mapping
 from typing import Any
 
 from aware.contracts import Step, WorkflowDefinition, WorkflowTool
-from aware.execution import ExecutionManifest, digest
+from aware.execution import ExecutionManifest, Session, digest
 from aware.matching.checkpoints import MatchingCodec
 from aware.matching.engine import Pipeline
+from aware.matching.transitions import Scope, checkpoint, recording
 from aware.matching.workflow import MatchingWorkflow
 
 
 def compile_matching_workflow(
     pipeline: MatchingWorkflow | Pipeline, bindings: Mapping[str, Any], manifest: ExecutionManifest
 ) -> tuple[WorkflowDefinition[Any], dict[str, WorkflowTool[Any]], MatchingCodec]:
-    """Bind a catalogue and expose one durable step per query batch.
+    """Bind a catalogue and checkpoint each transition within a batch.
 
-    Input contains queries and optional excluded_by_id. Opaque components inside a
-    batch share its recovery boundary. Declare external_effect for billable batches.
+    Input contains queries and optional excluded_by_id. Use model_stages to
+    identify opaque components making one billable call per invocation.
     """
     flow = pipeline if isinstance(pipeline, MatchingWorkflow) else MatchingWorkflow(pipeline)
 
@@ -26,7 +27,15 @@ def compile_matching_workflow(
         )
         return {**state, "results": results}
 
-    identity = digest([vars(manifest), bindings["catalogue_revision"]])
+    models = tuple(bindings.get("model_stages", ()))
+    identity = digest([vars(manifest), bindings["catalogue_revision"], models, "matching-v2"])
+
+    def durable(state: Any, key: str, session: Session) -> Any:
+        codec = MatchingCodec()
+        scope = Scope(session, "match/" + key, digest([identity, codec.encode(state)]), models)
+        with recording(scope):
+            return checkpoint("result", match, state, key)
+
     definition: WorkflowDefinition[Any] = WorkflowDefinition(
         identity, (Step("match", "match"),), "match"
     )
@@ -34,7 +43,10 @@ def compile_matching_workflow(
         definition,
         {
             "match": WorkflowTool(
-                "match", match, external_effect=bindings.get("external_effect", True)
+                "match",
+                match,
+                external_effect=bindings.get("external_effect", True),
+                durable=durable,
             )
         },
         MatchingCodec(),

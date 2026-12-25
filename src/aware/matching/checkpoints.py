@@ -10,13 +10,18 @@ from aware.matching.contracts import (
     Candidate,
     CandidateBatch,
     MatchResult,
+    PipelineBatchResult,
     PipelineOutcome,
     PipelineResult,
+    PreparationProvenance,
+    PreparedCatalogueContext,
+    PreparedQueryContext,
     RerankResult,
     StageOutcome,
     StageSnapshot,
 )
-from aware.matching.filtering import Decision
+from aware.matching.filtering import Decision, FilterResult
+from aware.matching.lexical import _LexicalFeatures
 
 TYPES: dict[str, Any] = {
     t.__name__: t
@@ -28,6 +33,12 @@ TYPES: dict[str, Any] = {
         RerankResult,
         StageSnapshot,
         Decision,
+        FilterResult,
+        PreparationProvenance,
+        PreparedQueryContext,
+        PreparedCatalogueContext,
+        PipelineBatchResult,
+        _LexicalFeatures,
     )
 }
 
@@ -42,7 +53,9 @@ def pack(value: Any) -> Any:
     if isinstance(value, Mapping):
         if any(not isinstance(key, str) for key in value):
             raise TypeError("Expected string keys")
-        return ["mapping", {key: pack(v) for key, v in value.items()}]
+        return ["mapping", [[key, pack(v)] for key, v in value.items()]]
+    if isinstance(value, frozenset) and all(isinstance(v, str) for v in value):
+        return ["terms", sorted(value)]
     if isinstance(value, (tuple, list)):
         return [type(value).__name__, [pack(v) for v in value]]
     if isinstance(value, (StageOutcome, PipelineOutcome)):
@@ -59,12 +72,16 @@ def unpack(pair: Any) -> Any:
         return data
     if tag in ("StageOutcome", "PipelineOutcome"):
         return (StageOutcome if tag == "StageOutcome" else PipelineOutcome)(data)
+    if tag == "terms":
+        return frozenset(data)
+    if tag == "mapping":
+        return {k: unpack(v) for k, v in data}
     if tag == "tuple":
         return tuple(map(unpack, data))
     if tag == "list":
         return list(map(unpack, data))
     values = {k: unpack(v) for k, v in data.items()}
-    return values if tag == "mapping" else TYPES[tag](**values)
+    return TYPES[tag](**values)
 
 
 class MatchingCodec:

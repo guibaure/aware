@@ -27,6 +27,7 @@ from aware.matching.contracts import (
     StageOutcome,
     StageSnapshot,
 )
+from aware.matching.transitions import RecoveryError, checkpoint
 
 
 def _component_requirements(component: object, kind: str) -> ComponentRequirements:
@@ -83,6 +84,8 @@ class ComponentRegistry:
             raise ValueError(f"unknown {kind} component {selection.name!r}") from exc
         try:
             component = factory(selection.parameters)
+        except RecoveryError:
+            raise
         except Exception as exc:
             raise ValueError(
                 f"cannot configure {kind} component {selection.name!r}: {exc}"
@@ -197,8 +200,11 @@ class Pipeline:
 
         started = time.perf_counter()
         try:
-            prepared_catalogue = self.preparation.prepare_catalogue(
-                catalogue, self.requirements.catalogue
+            prepared_catalogue = checkpoint(
+                "catalogue",
+                self.preparation.prepare_catalogue,
+                catalogue,
+                self.requirements.catalogue,
             )
             if not isinstance(prepared_catalogue, PreparedCatalogueContext):
                 raise TypeError("prepare_catalogue must return PreparedCatalogueContext")
@@ -207,6 +213,8 @@ class Pipeline:
             _require_representations(
                 prepared_catalogue.representations, self.requirements.catalogue, "catalogue"
             )
+        except RecoveryError:
+            raise
         except Exception as exc:
             preparation_timings["catalogue"] = time.perf_counter() - started
             message = _error_message(exc)
@@ -221,7 +229,9 @@ class Pipeline:
         started = time.perf_counter()
         try:
             prepared_batch = tuple(
-                self.preparation.prepare_batch(
+                checkpoint(
+                    "batch",
+                    self.preparation.prepare_batch,
                     raw_queries,
                     prepared_catalogue,
                     self.requirements.batch_query,
@@ -232,6 +242,8 @@ class Pipeline:
                 _require_representations(
                     context.representations, self.requirements.batch_query, "batch query"
                 )
+        except RecoveryError:
+            raise
         except Exception as exc:
             preparation_timings["batch"] = time.perf_counter() - started
             message = _error_message(exc)
@@ -242,7 +254,9 @@ class Pipeline:
         preparation_timings["batch"] = time.perf_counter() - started
 
         results = tuple(
-            self._run_prepared(query_id, batch_context, prepared_catalogue)
+            checkpoint(
+                "query:" + query_id, self._run_prepared, query_id, batch_context, prepared_catalogue
+            )
             for query_id, batch_context in zip(query_ids, prepared_batch, strict=True)
         )
         return PipelineBatchResult(results, preparation_timings)
@@ -256,8 +270,12 @@ class Pipeline:
         timings: dict[str, float] = {}
         try:
             started = time.perf_counter()
-            query = self.preparation.prepare_query(
-                batch_context, catalogue, self.requirements.query
+            query = checkpoint(
+                "prepare_query",
+                self.preparation.prepare_query,
+                batch_context,
+                catalogue,
+                self.requirements.query,
             )
             timings["query_preparation"] = time.perf_counter() - started
             if not isinstance(query, PreparedQueryContext):
@@ -271,6 +289,8 @@ class Pipeline:
                 (*self.requirements.batch_query, *self.requirements.query),
                 "query",
             )
+        except RecoveryError:
+            raise
         except Exception as exc:
             timings["query_preparation"] = time.perf_counter() - started
             return _failed_result(
@@ -282,10 +302,12 @@ class Pipeline:
 
         try:
             started = time.perf_counter()
-            retrieval = self.retriever.retrieve(query, catalogue)
+            retrieval = checkpoint("retrieval", self.retriever.retrieve, query, catalogue)
             timings["retrieval"] = time.perf_counter() - started
             if not isinstance(retrieval, CandidateBatch):
                 raise TypeError("retrieve must return CandidateBatch")
+        except RecoveryError:
+            raise
         except Exception as exc:
             timings["retrieval"] = time.perf_counter() - started
             return _failed_result(
@@ -323,13 +345,15 @@ class Pipeline:
         else:
             try:
                 started = time.perf_counter()
-                matching = self.matcher.match(query, catalogue, retrieval)
+                matching = checkpoint("matching", self.matcher.match, query, catalogue, retrieval)
                 elapsed = time.perf_counter() - started
                 if not isinstance(matching, MatchResult):
                     raise TypeError("match must return MatchResult")
                 matching = replace(matching, elapsed_seconds=elapsed)
                 matching = _normalise_match_result(retrieval, matching)
                 timings["matching"] = elapsed
+            except RecoveryError:
+                raise
             except Exception as exc:
                 elapsed = time.perf_counter() - started
                 timings["matching"] = elapsed
@@ -386,7 +410,7 @@ class Pipeline:
 
         try:
             started = time.perf_counter()
-            reranking = self.reranker.rerank(query, catalogue, current)
+            reranking = checkpoint("reranking", self.reranker.rerank, query, catalogue, current)
             elapsed = time.perf_counter() - started
             if not isinstance(reranking, RerankResult):
                 raise TypeError("rerank must return RerankResult")
@@ -424,6 +448,8 @@ class Pipeline:
                 ordered = _normalise_rerank(current, reranking)
             else:
                 raise ValueError(f"unsupported reranker outcome: {reranking.outcome.value}")
+        except RecoveryError:
+            raise
         except Exception as exc:
             elapsed = time.perf_counter() - started
             timings["reranking"] = elapsed
@@ -460,7 +486,9 @@ def _require_representations(
     lifecycle: str,
 ) -> None:
     missing = [
-        requirement.name for requirement in requirements if requirement.identity not in available
+        requirement.name
+        for requirement in requirements
+        if available.get(requirement.identity) is None
     ]
     if missing:
         names = ", ".join(sorted(set(missing)))

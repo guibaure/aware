@@ -11,7 +11,8 @@ from typing import Any, cast
 
 from aware.evaluation import CasePair, EvaluationCase, EvaluationResult
 from aware.evaluation import metric_delta as metric_delta
-from aware.storage import BenchmarkStore, CampaignRecord, JsonCodec, WorkflowCodec
+from aware.execution import digest
+from aware.storage import BenchmarkStore, CampaignRecord, JsonCodec, OutputArchive, WorkflowCodec
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class BenchmarkReport:
     cases: tuple[EvaluationCase, ...]
     results: Mapping[str, tuple[EvaluationResult, ...]]
     metrics: Mapping[str, Mapping[str, object]]
+    repetition: str = "1"
 
 
 def paired_comparison(
@@ -196,6 +198,7 @@ class BenchmarkRunner:
         if not all((dataset_id, workflow_id, evaluator_id)):
             raise ValueError("dataset, workflow, and evaluator identities are required")
         self.store = store
+        self.outputs: OutputArchive | None = getattr(store, "outputs", None)
         self.dataset_id = dataset_id
         self.workflow_id = workflow_id
         self.evaluator_id = evaluator_id
@@ -203,6 +206,14 @@ class BenchmarkRunner:
         self.evaluate = evaluate
         self.codec = codec or JsonCodec()
         self.aggregate = aggregate
+
+    @staticmethod
+    def _trial(campaign_id: str, repetition: str) -> str:
+        if not repetition.strip() or not campaign_id or campaign_id.startswith("aware:trial:"):
+            raise ValueError("Expected campaign and repetition identities")
+        return (
+            campaign_id if repetition == "1" else "aware:trial:" + digest([campaign_id, repetition])
+        )
 
     def resolve_uncertain(
         self,
@@ -212,6 +223,7 @@ class BenchmarkRunner:
         *,
         result: EvaluationResult | None = None,
         retry: bool = False,
+        repetition: str = "1",
     ) -> None:
         """Settle a case whose execution was interrupted.
 
@@ -231,7 +243,7 @@ class BenchmarkRunner:
         if result is not None and result.case_id != case_id:
             raise ValueError("resolved result must have the same case identity")
         self.store.resolve(
-            campaign_id,
+            self._trial(campaign_id, repetition),
             configuration,
             case_id,
             result=self.codec.encode(asdict(result)) if result is not None else None,
@@ -242,6 +254,8 @@ class BenchmarkRunner:
         campaign_id: str,
         cases: Sequence[EvaluationCase],
         configurations: Mapping[str, object],
+        *,
+        repetition: str = "1",
     ) -> BenchmarkReport:
         """Run a campaign, or resume it where it stopped.
 
@@ -261,6 +275,30 @@ class BenchmarkRunner:
                 cases, identities or configurations.
             RuntimeError: If an interrupted case awaits `resolve_uncertain`.
         """
+        return self._report(campaign_id, cases, configurations, repetition, False)
+
+    def reevaluate(
+        self,
+        campaign_id: str,
+        cases: Sequence[EvaluationCase],
+        configurations: Mapping[str, object],
+        *,
+        repetition: str = "1",
+    ) -> BenchmarkReport:
+        """Score previously saved outputs without reserving or executing a case."""
+        if self.outputs is None:
+            raise ValueError("The store has no independent output archive")
+        return self._report(campaign_id, cases, configurations, repetition, True)
+
+    def _report(
+        self,
+        campaign_id: str,
+        cases: Sequence[EvaluationCase],
+        configurations: Mapping[str, object],
+        repetition: str,
+        offline: bool,
+    ) -> BenchmarkReport:
+        trial = self._trial(campaign_id, repetition)
         cases = tuple(cases)
         if (
             not campaign_id
@@ -281,39 +319,68 @@ class BenchmarkRunner:
             for name, value in configurations.items()
         }
         configuration_json = json.dumps(configuration_ids, sort_keys=True)
-        self.store.register(
-            CampaignRecord(
-                campaign_id,
-                self.dataset_id,
-                case_fingerprint,
-                self.workflow_id,
-                self.evaluator_id,
-                configuration_json,
+        if not offline:
+            self.store.register(
+                CampaignRecord(
+                    trial,
+                    self.dataset_id,
+                    case_fingerprint,
+                    self.workflow_id,
+                    self.evaluator_id,
+                    configuration_json,
+                )
             )
-        )
         results = {}
         for name, configuration in configurations.items():
             rows = []
             for case in cases:
-                stored = self.store.reserve(campaign_id, name, case.case_id)
-                if not stored.claimed:
-                    if stored.status != "completed":
-                        raise RuntimeError(
-                            f"uncertain benchmark execution: {campaign_id}/{name}/{case.case_id}"
-                        )
-                    payload = self.codec.decode(cast(str, stored.result))
-                    row = EvaluationResult(**payload)
+                key = (trial, name, case.case_id)
+                identity = digest(
+                    [
+                        self.dataset_id,
+                        self.workflow_id,
+                        configuration_ids[name],
+                        self.codec.encode(case.input),
+                    ]
+                )
+                stored = None if offline else self.store.reserve(*key)
+                if stored and stored.status == "completed":
+                    row = EvaluationResult(**self.codec.decode(cast(str, stored.result)))
+                    rows.append(row)
+                    continue
+                saved = self.outputs.load(key, identity) if self.outputs else None
+                if saved is not None:
+                    output = self.codec.decode(saved)
+                elif not stored:
+                    raise ValueError(f"No saved output for {key}")
+                elif not stored.claimed:
+                    raise RuntimeError(
+                        f"uncertain benchmark execution: {trial}/{name}/{case.case_id}"
+                    )
                 else:
                     try:
                         output = self.execute(configuration, case.input)
-                        row = self.evaluate(case, output)
                     except Exception:
                         row = EvaluationResult(case.case_id, "failed")
-                    if row.case_id != case.case_id:
-                        raise ValueError("evaluator changed the case identity")
-                    self.store.record_result(
-                        campaign_id, name, case.case_id, self.codec.encode(asdict(row))
-                    )
+                        self.store.record_result(*key, self.codec.encode(asdict(row)))
+                        rows.append(row)
+                        continue
+                    if self.outputs:
+                        self.outputs.save(key, identity, self.codec.encode(output))
+                try:
+                    row = self.evaluate(case, output)
+                except Exception:
+                    row = EvaluationResult(case.case_id, "failed")
+                    if self.outputs:
+                        rows.append(row)
+                        continue
+                if row.case_id != case.case_id:
+                    raise ValueError("evaluator changed the case identity")
+                encoded = self.codec.encode(asdict(row))
+                if self.outputs:
+                    self.outputs.score(key, self.evaluator_id, case_fingerprint, encoded)
+                if not offline:
+                    self.store.record_result(*key, encoded)
                 rows.append(row)
             results[name] = tuple(rows)
         metrics = {name: self.aggregate(cases, rows) for name, rows in results.items()}
@@ -327,4 +394,5 @@ class BenchmarkRunner:
             cases,
             results,
             metrics,
+            repetition,
         )

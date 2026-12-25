@@ -1,0 +1,252 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+import pytest
+
+from aware import ExecutionManifest, Journal, OperationResult
+from aware.config import resolve
+
+
+def manifest(path, **options):
+    return ExecutionManifest("demo-v1", *resolve(options, {}, path / "absent"))
+
+
+def test_empty_provider_setting_overrides_file(tmp_path, monkeypatch):
+    from examples.theorem_agent.model import connect, settings
+
+    file = tmp_path / ".env"
+    file.write_text(
+        "MODEL_API_KEY=private-key\nMODEL_BASE_URL=https://example.org\nAGENT_MODEL=test"
+    )
+    monkeypatch.setenv("MODEL_API_KEY", "")
+    monkeypatch.delenv("MODEL_BASE_URL", raising=False)
+    monkeypatch.delenv("AGENT_MODEL", raising=False)
+    with pytest.raises(ValueError, match="MODEL_API_KEY") as error:
+        connect(settings(file))
+    assert "private-key" not in str(error.value)
+    for invalid in [None, "", " ", "9" * 5000]:
+        with pytest.raises(ValueError, match="AWARE_TIMEOUT"):
+            resolve({"timeout": invalid}, {}, file)
+
+
+def test_late_reply_is_evidence_only(tmp_path):
+    db = Journal(tmp_path / "ops")
+    spec = manifest(tmp_path)
+    old = db.open("job", spec)
+    sync = Barrier(2, timeout=5)
+
+    def invoke(op):
+        sync.wait()
+        sync.wait()
+        return OperationResult(42, {"tokens": 7})
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(old.perform, "a", {}, invoke, int, model=True)
+        sync.wait()
+        current = db.open("job", spec)
+        sync.wait()
+        with pytest.raises(RuntimeError, match="Stale"):
+            future.result()
+    with db.transaction() as con:
+        assert con.execute("select raw,output from operations").fetchone() == (None, None)
+        assert con.execute("select kind from events").fetchall() == [("intent",)]
+        attempt, raw, usage = con.execute("select id, raw, usage from attempts").fetchone()
+        assert raw == "42" and json.loads(usage) == {"tokens": 7}
+    current.accept_receipt("a", attempt)
+    assert current.perform("a", {}, lambda _: pytest.fail(), int, model=True) == 42
+    assert current.usage()["calls"] == 1
+
+
+def test_policy_change_and_rerun(tmp_path):
+    db = Journal(tmp_path / "db")
+    spec = manifest(tmp_path, max_model_calls=0)
+    run = db.open("job", spec)
+    run.settings["max_model_calls"] = 100
+    with pytest.raises(RuntimeError, match="settings"):
+        run.perform("a", {}, lambda _: pytest.fail(), int, model=True)
+    run = db.open("job", spec)
+    with pytest.raises(ValueError):
+        run.configure({"max_model_calls": -1}, reason="bad")
+    run.configure({"max_model_calls": 1}, reason="approved")
+    run.perform("a", {}, lambda _: OperationResult(8, {}), int, model=True)
+    run.complete(8)
+    with pytest.raises(RuntimeError):
+        run.perform("b", {}, lambda _: pytest.fail(), int)
+    rerun = run.rerun("replacement")
+    assert rerun.perform("a", {}, lambda _: OperationResult(9, {}), int, model=True) == 9
+    with db.transaction() as con:
+        assert con.execute("select state from runs where id='job'").fetchone() == ("8",)
+        assert con.execute(
+            "select predecessor from lineage where run='replacement'"
+        ).fetchone() == ("job",)
+        assert con.execute("select reason from policy_changes").fetchone() == ("approved",)
+
+
+def test_atomic_transition_and_pending(tmp_path):
+    from aware import PendingOperation, Step, WorkflowDefinition, WorkflowRunner, WorkflowTool
+    from aware.execution import OperationPendingError
+
+    journal = Journal(tmp_path / "ops")
+    spec = manifest(tmp_path)
+    session = journal.open("root", spec)
+    with pytest.raises(OperationPendingError):
+        session.perform("remote", {}, lambda op: PendingOperation(op.attempt), int)
+    with journal.transaction() as con:
+        attempt = con.execute("select attempt from operations").fetchone()[0]
+    journal.receipt(attempt, OperationResult("5", {}))
+    assert session.perform("remote", {}, lambda _: pytest.fail(), int) == 5
+    calls = []
+
+    def increment(state, key):
+        calls.append(key)
+        return state + 1
+
+    def runner():
+        return WorkflowRunner(
+            {"inc": WorkflowTool("inc", increment)},
+            session=journal.open("root", spec),
+            definition=WorkflowDefinition("v1", (Step("x", "inc"),), "x"),
+        )
+
+    with journal.transaction() as con:
+        con.execute("""create trigger crash before insert on transitions
+        when new.data like '%completed%' begin select raise(abort,'crash'); end""")
+    assert runner().start(1).status == "failed"
+    with journal.transaction() as con:
+        con.execute("drop trigger crash")
+        assert con.execute(
+            "select output from operations where location='tool/0/inc'"
+        ).fetchone() == (None,)
+    assert runner().resume("root", resolution="retry").state == 2
+    assert len(calls) == 1
+
+
+def test_pending_children_resume_without_worker(tmp_path):
+    from aware import (
+        BudgetGrant,
+        Delegate,
+        DelegationSpec,
+        Join,
+        Step,
+        WorkflowDefinition,
+        WorkflowRunner,
+    )
+    from aware.agents import child_session, finish
+
+    spec = manifest(tmp_path)
+    db = Journal(tmp_path / "db")
+
+    def runner(session):
+        return WorkflowRunner(
+            {
+                "spawn": Delegate(
+                    lambda n: (DelegationSpec("task", n, ("local",), BudgetGrant(0)),)
+                ).tool("spawn"),
+                "collect": Join(lambda n, results: results.children[0].output).tool("collect"),
+            },
+            definition=WorkflowDefinition(
+                "v1", (Step("spawn", "spawn", "collect"), Step("collect", "collect")), "spawn"
+            ),
+            session=session,
+        )
+
+    session = db.open("p", spec)
+    assert runner(session).start(4).status == "waiting_children"
+    with db.transaction() as con:
+        child_id = con.execute("select child from links").fetchone()[0]
+    finish(child_session(session, child_id), 5)
+    result = runner(db.open("p", spec)).resume("p")
+    assert result.status == "completed" and result.state == 5
+
+
+def test_resume_claim_checks_revision(tmp_path):
+    journal = Journal(tmp_path / "ops")
+    original = journal.open("a", manifest(tmp_path))
+
+    def claim(_):
+        try:
+            return journal.resume("a", original.revision)
+        except RuntimeError:
+            return None
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sum(r is not None for r in pool.map(claim, range(2))) == 1
+
+
+def test_meta_prompt_revalidate_and_specialise(tmp_path):
+    from aware.prompts import ModelInvocationIdentity, RenderedPrompt, generate_prompt
+
+    journal = Journal(tmp_path / "ops")
+    spec = manifest(tmp_path)
+    identity = ModelInvocationIdentity(RenderedPrompt("[]", "null"), "provider", "demo", "r1", "{}")
+    calls = []
+
+    def invoke(op):
+        calls.append(op)
+        return OperationResult(
+            {
+                "revision": "1",
+                "variables": {"name": "string"},
+                "messages": [{"role": "user", "parts": [{"fragment": "hello"}]}],
+                "fragments": {"hello": ["Hello ", {"variable": "name"}]},
+            },
+            {},
+        )
+
+    with pytest.raises(ValueError):
+        generate_prompt(journal.open("root", spec), "generate", identity, invoke, {"name": 0})
+    for name in ("Zoe", "Ari"):
+        prompt = generate_prompt(
+            journal.open("root", spec), "generate", identity, invoke, {"name": name}
+        )
+        assert json.loads(prompt.messages)[0]["content"] == f"Hello {name}"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "part", [{"fragment": "missing"}, {"variable": []}, {"variable": "unknown"}]
+)
+def test_bad_prompt_segments(part):
+    from aware import PromptDefinition, render_prompt
+
+    with pytest.raises(ValueError):
+        render_prompt(
+            PromptDefinition.freeze(
+                {"revision": "1", "messages": [{"role": "user", "parts": [part]}]}
+            ),
+            {},
+        )
+
+
+def test_three_model_roles_and_budget(tmp_path):
+    from examples.math_results_pilot.pilot import DATA, load_pilot
+    from examples.theorem_agent.durable import team
+    from examples.theorem_agent.model import Placeholder
+
+    settings, origins = resolve(
+        {
+            "researcher_model": "research",
+            "critic_model": "critique",
+            "ranker_model": "rank",
+            "max_model_calls": 3,
+        },
+        {},
+        None,
+    )
+    settings["simulation"] = False
+    spec = ExecutionManifest("three", settings, origins)
+    db = Journal(tmp_path / "db")
+    pilot = load_pilot(DATA)
+    seen = []
+
+    def execute(op):
+        seen.append(op.inputs["model"])
+        return OperationResult(Placeholder().chat(**op.inputs), {"prompt_tokens": 4})
+
+    for _ in range(2):
+        session = db.open("p", spec)
+        result = team(pilot, "math-001", session, execute)
+        assert len(result["suggestions"]) == 10
+        assert session.usage()["usage"] == {"prompt_tokens": 12}
+    assert seen == ["research", "rank", "critique"]

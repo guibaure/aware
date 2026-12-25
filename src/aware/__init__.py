@@ -6,12 +6,18 @@ Local workflows with explicit action policy and reproducible evaluation.
 from aware.agents import (
     BudgetGrant,
     ChildResult,
+    Delegate,
     DelegationSpec,
+    Join,
     JoinResult,
     ResolutionResult,
+    child_session,
     delegate,
+    finish,
     join,
+    schedule,
 )
+from aware.artifacts import ArtifactRef, Artifacts
 from aware.contracts import (
     AgentDriver,
     Branch,
@@ -22,7 +28,15 @@ from aware.contracts import (
     WorkflowTool,
 )
 from aware.evaluation import ranking_metrics
-from aware.execution import ExecutionManifest, Journal, OperationContext, OperationResult, Session
+from aware.execution import (
+    ExecutionManifest,
+    Journal,
+    OperationContext,
+    OperationPendingError,
+    OperationResult,
+    PendingOperation,
+    Session,
+)
 from aware.matching import MatchingWorkflow, index_records
 from aware.matching.model_api import ModelAPI, model_workflow
 from aware.policies import ActionPolicy
@@ -44,14 +58,18 @@ from aware.storage import (
 __all__ = [
     "ActionPolicy",
     "AgentDriver",
+    "ArtifactRef",
+    "Artifacts",
     "BenchmarkStore",
     "Branch",
     "BudgetGrant",
     "CampaignRecord",
     "CaseReservation",
     "ChildResult",
+    "Delegate",
     "DelegationSpec",
     "ExecutionManifest",
+    "Join",
     "JoinResult",
     "Journal",
     "JsonCodec",
@@ -59,7 +77,9 @@ __all__ = [
     "ModelAPI",
     "ModelInvocationIdentity",
     "OperationContext",
+    "OperationPendingError",
     "OperationResult",
+    "PendingOperation",
     "PromptDefinition",
     "RenderedPrompt",
     "ResolutionResult",
@@ -76,10 +96,13 @@ __all__ = [
     "WorkflowDefinition",
     "WorkflowRunner",
     "WorkflowTool",
+    "child_session",
     "delegate",
+    "finish",
     "index_records",
     "join",
     "model_workflow",
     "ranking_metrics",
     "render_prompt",
+    "schedule",
 ]

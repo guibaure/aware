@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from aware.contracts import WorkflowTool
 from aware.execution import ExecutionManifest, Session, digest, encode
 
 
@@ -56,18 +57,20 @@ class ResolutionResult:
 def delegate(parent: Session, group: str, specs: tuple[DelegationSpec, ...]) -> tuple[str, ...]:
     """Reserve calls and publish child manifests together."""
     config = parent.settings
-    if not specs or config["max_depth"] < 1:
+    if not group.strip() or not specs or config["max_depth"] < 1:
         raise ValueError("Invalid delegation depth or group")
     manifests = []
     for spec in specs:
         if (
-            type(spec.budget.calls) is not int
+            not spec.target.strip()
+            or not spec.output_contract.strip()
+            or type(spec.budget.calls) is not int
             or spec.budget.calls < 0
             or not set(spec.capabilities) <= set(config.get("capabilities", ["model", "local"]))
         ):
             raise ValueError("Invalid grant")
         settings = {
-            **config,
+            **{k: v for k, v in config.items() if k not in ("context", "output_contract")},
             "max_model_calls": spec.budget.calls,
             "max_depth": config["max_depth"] - 1,
             "capabilities": spec.capabilities,
@@ -159,7 +162,7 @@ def join(parent: Session, group: str) -> JoinResult | None:
     return JoinResult(tuple(ChildResult(**json.loads(row[0])) for row in rows))
 
 
-def _schedule(
+def schedule(
     parent: Session, group: str, specs: tuple[DelegationSpec, ...], run: Callable[[Session], Any]
 ) -> JoinResult:
     """Run outstanding children under the parent's concurrency limit."""
@@ -209,3 +212,48 @@ def _schedule(
     if result is None:
         raise RuntimeError("Missing child")
     return result
+
+
+_schedule = schedule
+
+
+class WaitingChildrenError(RuntimeError):
+    """Suspend a workflow while a group still has outstanding results."""
+
+
+def _requires_session(state: Any, key: str) -> Any:
+    raise ValueError("A delegation requires a session")
+
+
+@dataclass(frozen=True)
+class Delegate:
+    """Create an isolated child group for this step occurrence."""
+
+    specs: Callable[[Any], tuple[DelegationSpec, ...]]
+
+    def tool(self, name: str) -> WorkflowTool[Any]:
+        """Retain the group key alongside the parent's continuation."""
+
+        def start(state: Any, key: str, session: Session) -> Any:
+            delegate(session, key, self.specs(state))
+            return {"group": key, "parent": state}
+
+        return WorkflowTool(name, _requires_session, durable=start)
+
+
+@dataclass(frozen=True)
+class Join:
+    """Yield the worker until an ordered group is ready for application resolution."""
+
+    resolve: Callable[[Any, JoinResult], Any]
+
+    def tool(self, name: str) -> WorkflowTool[Any]:
+        """Consume a saved delegation without copying child conversations."""
+
+        def collect(state: Any, key: str, session: Session) -> Any:
+            result = join(session, state["group"])
+            if result is None:
+                raise WaitingChildrenError
+            return self.resolve(state["parent"], result)
+
+        return WorkflowTool(name, _requires_session, durable=collect)

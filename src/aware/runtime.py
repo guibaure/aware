@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
 from typing import Generic, cast
 
+from aware.agents import WaitingChildrenError
 from aware.composition import CompiledBranch, compile_workflow
 from aware.contracts import (
     AgentDriver,
@@ -19,7 +21,7 @@ from aware.contracts import (
 )
 from aware.execution import OperationContext, OperationResult, Session
 from aware.policies import ActionPolicy
-from aware.storage import JsonCodec, RunRecord, RunStore, WorkflowCodec
+from aware.storage import JournalRunStore, JsonCodec, RunRecord, RunStore, WorkflowCodec
 
 _UNSET = object()
 
@@ -57,7 +59,7 @@ class WorkflowRunner(Generic[State]):
     def __init__(
         self,
         tools: Mapping[str, WorkflowTool[State]],
-        store: RunStore,
+        store: RunStore | None = None,
         *,
         definition: WorkflowDefinition[State] | None = None,
         driver: AgentDriver[State] | None = None,
@@ -88,6 +90,10 @@ class WorkflowRunner(Generic[State]):
         if any(name != tool.name for name, tool in tools.items()):
             raise ValueError("tool keys must equal tool names")
         self.tools = dict(tools)
+        if store is None:
+            if session is None:
+                raise ValueError("A store or session is required")
+            store = JournalRunStore(session)
         self.store = store
         self.definition = definition
         self.driver = driver
@@ -169,6 +175,8 @@ class WorkflowRunner(Generic[State]):
         edited = edited_state is not _UNSET
         if edited and not (approve and row["status"] == "awaiting_approval"):
             raise ValueError("an edited state requires the approval of a waiting run")
+        if row["status"] == "waiting_children":
+            _set(row, status="ready")
         if row["status"] == "awaiting_approval":
             if approve is None:
                 return self._result(row)
@@ -276,6 +284,11 @@ class WorkflowRunner(Generic[State]):
             try:
                 state = self._invoke(row, tool, key, retry)
                 retry = False
+            except WaitingChildrenError:
+                _set(row, status="waiting_children", pending_tool=tool_name)
+                self.store.save(row, event=(tool_name, "waiting_children"))
+                return self._result(row)
+
             except Exception as exc:
                 _set(
                     row,
@@ -285,6 +298,10 @@ class WorkflowRunner(Generic[State]):
                 )
                 self.store.save(row, event=(tool_name, row["status"]))
                 return self._result(row)
+            if isinstance(self.store, JournalRunStore) and tool.durable is None:
+                if row["status"] == "completed":
+                    return self._result(row)
+                continue
             try:
                 self._complete(row, tool_name, state, "completed")
             except (TypeError, ValueError) as exc:
@@ -325,6 +342,21 @@ class WorkflowRunner(Generic[State]):
         if self.session is None:
             return tool.run(self.codec.decode(row["state"]), key)
 
+        if tool.durable is not None:
+            previous = self.session.retry_pending
+            self.session.retry_pending = previous or retry
+            try:
+                return tool.durable(self.codec.decode(row["state"]), key, self.session)
+            finally:
+                self.session.retry_pending = previous
+
+        def commit(db: sqlite3.Connection, encoded: str) -> None:
+            if isinstance(self.store, JournalRunStore):
+                next_row = row.copy()
+                self._transition(next_row, encoded)
+                self.store.write(db, next_row, (tool.name, "completed"))
+                row.update(next_row)
+
         def invoke(op: OperationContext) -> OperationResult:
             state = tool.run(self.codec.decode(op.inputs["state"]), key)
             return OperationResult(self.codec.encode(state), {})
@@ -336,6 +368,7 @@ class WorkflowRunner(Generic[State]):
                 invoke,
                 lambda value: value,
                 model=tool.name in self.model_tools,
+                commit=commit,
                 retry=retry,
             )
         )
@@ -368,7 +401,11 @@ class WorkflowRunner(Generic[State]):
     def _complete(
         self, row: RunRecord, tool_name: str, state: State, outcome: str
     ) -> RunResult[State]:
-        encoded = self.codec.encode(state)
+        self._transition(row, self.codec.encode(state))
+        self.store.save(row, event=(tool_name, outcome))
+        return self._result(row)
+
+    def _transition(self, row: RunRecord, encoded: str) -> None:
         next_step = (
             cast(Step, self.steps[cast(str, row["next_step"])]).next_step
             if self.definition
@@ -384,11 +421,8 @@ class WorkflowRunner(Generic[State]):
             approved=0,
             error="",
         )
-        self.store.save(row, event=(tool_name, outcome))
         if self.definition and next_step is None:
             row["status"] = "completed"
-            self.store.save(row)
-        return self._result(row)
 
     def _result(self, row: RunRecord) -> RunResult[State]:
         return RunResult(

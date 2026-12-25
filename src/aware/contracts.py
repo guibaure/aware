@@ -6,6 +6,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Generic, Protocol, TypeVar
 
+from aware.execution import Session
+
 State = TypeVar("State")
 StateContra = TypeVar("StateContra", contravariant=True)
 
@@ -135,6 +137,7 @@ class WorkflowTool(Generic[State]):
     name: str
     run: Callable[[State, str], State]
     external_effect: bool = False
+    durable: Callable[[State, str, Session], State] | None = None
 
 
 @dataclass(frozen=True)

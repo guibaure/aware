@@ -16,7 +16,13 @@ class PromptDefinition:
     @classmethod
     def freeze(cls, definition: dict[str, Any]) -> "PromptDefinition":
         """Detach a definition from mutable caller data."""
-        if not definition.get("revision") or not definition.get("messages"):
+        if (
+            not isinstance(definition, dict)
+            or not isinstance(definition.get("revision"), str)
+            or not definition["revision"].strip()
+            or not isinstance(definition.get("messages"), list)
+            or not definition["messages"]
+        ):
             raise ValueError("Missing revision or messages")
         return cls(encode(definition))
 
@@ -58,11 +64,19 @@ def render_prompt(definition: PromptDefinition, values: dict[str, Any]) -> Rende
     doc = json.loads(definition.source)
     types = {"string": str, "integer": int, "boolean": bool, "array": list, "object": dict}
     declared = doc.get("variables", {})
-    if declared.keys() != values.keys() or any(
-        type(values[k]) is not types.get(t) for k, t in declared.items()
+    if (
+        not isinstance(declared, dict)
+        or declared.keys() != values.keys()
+        or any(
+            not isinstance(t, str) or type(values[k]) is not types.get(t)
+            for k, t in declared.items()
+        )
     ):
         raise ValueError("Invalid prompt variables")
     fragments = doc.get("fragments", {})
+
+    if not isinstance(fragments, dict):
+        raise ValueError("Invalid prompt fragments")
 
     def render(parts: Any, path: tuple[str, ...]) -> str:
         if not isinstance(parts, list):
@@ -72,13 +86,17 @@ def render_prompt(definition: PromptDefinition, values: dict[str, Any]) -> Rende
             if isinstance(part, str):
                 result.append(part)
             elif (
-                isinstance(part, dict) and set(part) == {"variable"} and part["variable"] in values
+                isinstance(part, dict)
+                and set(part) == {"variable"}
+                and isinstance(part["variable"], str)
+                and part["variable"] in values
             ):
                 value = values[part["variable"]]
                 result.append(value if isinstance(value, str) else encode(value))
             elif (
                 isinstance(part, dict)
                 and set(part) == {"fragment"}
+                and isinstance(part["fragment"], str)
                 and part["fragment"] in fragments
             ):
                 name = part["fragment"]
@@ -93,7 +111,11 @@ def render_prompt(definition: PromptDefinition, values: dict[str, Any]) -> Rende
         render(parts, (name,))
     messages = []
     for msg in doc["messages"]:
-        if msg["role"] not in ("system", "assistant", "user", "tool"):
+        if (
+            not isinstance(msg, dict)
+            or "parts" not in msg
+            or msg.get("role") not in ("system", "assistant", "user", "tool")
+        ):
             raise ValueError("Invalid role")
         messages.append({"role": msg["role"], "content": render(msg["parts"], ())})
     return RenderedPrompt(encode(messages), encode(doc.get("schema")))
@@ -124,7 +146,8 @@ def generate_prompt(
             "schema": json.loads(request.prompt.schema),
             "model": request.model,
             "parameters": json.loads(request.parameters),
-            "bindings_digest": digest(values),
+            "provider": request.provider,
+            "revision": request.revision,
         },
         execute,
         validate,
