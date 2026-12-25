@@ -10,10 +10,11 @@ from aware import ExecutionManifest, Journal, OperationResult
 from aware.config import resolve
 from aware.control import Control
 from aware.execution import digest
+from tests.objectives import OBJECTIVE, RULES
 
 
 def manifest(path, **options):
-    return ExecutionManifest("demo-v1", *resolve(options, {}, path / "absent"))
+    return ExecutionManifest("demo-v1", *resolve(options, {}, path / "absent"), OBJECTIVE)
 
 
 def test_empty_provider_setting_overrides_file(tmp_path, monkeypatch):
@@ -35,7 +36,7 @@ def test_empty_provider_setting_overrides_file(tmp_path, monkeypatch):
 
 
 def test_late_reply_is_evidence_only(tmp_path):
-    db = Journal(tmp_path / "ops")
+    db = Journal(tmp_path / "ops", RULES)
     spec = manifest(tmp_path)
     old = db.open("job", spec)
     sync = Barrier(2, timeout=5)
@@ -63,7 +64,7 @@ def test_late_reply_is_evidence_only(tmp_path):
 
 
 def test_policy_change_and_rerun(tmp_path):
-    db = Journal(tmp_path / "db")
+    db = Journal(tmp_path / "db", RULES)
     spec = manifest(tmp_path, max_model_calls=0)
     run = db.open("job", spec)
     run.settings["max_model_calls"] = 100
@@ -88,7 +89,7 @@ def test_policy_change_and_rerun(tmp_path):
 
 
 def test_only_the_rerun_adopts_an_artifact(tmp_path):
-    journal = Journal(tmp_path / "db")
+    journal = Journal(tmp_path / "db", RULES)
     control = Control(journal, {}, 5)
     run = journal.open("job", manifest(tmp_path))
     ref = control.artifacts.put("job", b"proof")
@@ -110,7 +111,7 @@ def test_atomic_transition_and_pending(tmp_path):
     from aware import PendingOperation, Step, WorkflowDefinition, WorkflowRunner, WorkflowTool
     from aware.execution import OperationPendingError
 
-    journal = Journal(tmp_path / "ops")
+    journal = Journal(tmp_path / "ops", RULES)
     spec = manifest(tmp_path)
     session = journal.open("root", spec)
     with pytest.raises(OperationPendingError):
@@ -129,7 +130,7 @@ def test_atomic_transition_and_pending(tmp_path):
         return WorkflowRunner(
             {"inc": WorkflowTool("inc", increment)},
             session=journal.open("root", spec),
-            definition=WorkflowDefinition("v1", (Step("x", "inc"),), "x"),
+            definition=WorkflowDefinition("v1", (Step("x", "inc"),), "x", OBJECTIVE),
         )
 
     with journal.transaction() as con:
@@ -158,18 +159,21 @@ def test_pending_children_resume_without_worker(tmp_path):
     from aware.agents import child_session, finish
 
     spec = manifest(tmp_path)
-    db = Journal(tmp_path / "db")
+    db = Journal(tmp_path / "db", RULES)
 
     def runner(session):
         return WorkflowRunner(
             {
                 "spawn": Delegate(
-                    lambda n: (DelegationSpec("task", n, ("local",), BudgetGrant(0)),)
+                    lambda n: (DelegationSpec("task", n, ("local",), BudgetGrant(0), OBJECTIVE),)
                 ).tool("spawn"),
                 "collect": Join(lambda n, results: results.children[0].output).tool("collect"),
             },
             definition=WorkflowDefinition(
-                "v1", (Step("spawn", "spawn", "collect"), Step("collect", "collect")), "spawn"
+                "v1",
+                (Step("spawn", "spawn", "collect"), Step("collect", "collect")),
+                "spawn",
+                OBJECTIVE,
             ),
             session=session,
         )
@@ -184,7 +188,7 @@ def test_pending_children_resume_without_worker(tmp_path):
 
 
 def test_resume_claim_checks_revision(tmp_path):
-    journal = Journal(tmp_path / "ops")
+    journal = Journal(tmp_path / "ops", RULES)
     original = journal.open("a", manifest(tmp_path))
 
     def claim(_):
@@ -200,7 +204,7 @@ def test_resume_claim_checks_revision(tmp_path):
 def test_meta_prompt_revalidate_and_specialise(tmp_path):
     from aware.prompts import ModelInvocationIdentity, RenderedPrompt, generate_prompt
 
-    journal = Journal(tmp_path / "ops")
+    journal = Journal(tmp_path / "ops", RULES)
     spec = manifest(tmp_path)
     identity = ModelInvocationIdentity(RenderedPrompt("[]", "null"), "provider", "demo", "r1", "{}")
     calls = []
@@ -254,6 +258,7 @@ def test_bad_prompt_segments(part):
 
 def test_three_model_roles_and_budget(tmp_path):
     from examples.math_results_pilot.pilot import DATA, load_pilot
+    from examples.theorem_agent import agent
     from examples.theorem_agent.durable import team
     from examples.theorem_agent.model import Placeholder
 
@@ -268,8 +273,8 @@ def test_three_model_roles_and_budget(tmp_path):
         None,
     )
     settings["simulation"] = False
-    spec = ExecutionManifest("three", settings, origins)
-    db = Journal(tmp_path / "db")
+    spec = ExecutionManifest("three", settings, origins, agent.OBJECTIVE)
+    db = Journal(tmp_path / "db", agent.RULES)
     pilot = load_pilot(DATA)
     seen = []
 

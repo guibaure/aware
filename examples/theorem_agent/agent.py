@@ -5,12 +5,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aware import ActionPolicy, SQLiteRunStore, WorkflowRunner, WorkflowTool
+from aware import (
+    Action,
+    ActionPolicy,
+    DecisionContext,
+    Group,
+    ObjectiveSpec,
+    Observation,
+    SQLiteRunStore,
+    WorkflowRunner,
+    WorkflowTool,
+)
 from aware.matching import MatchingWorkflow, PipelineOutcome
 from examples.math_results_pilot.pilot import Pilot, Row, pipeline, symbols
 from examples.theorem_agent.model import ChatModel
@@ -240,6 +250,133 @@ def check(pilot: Pilot, problem_id: str, suggestion: Mapping[str, str]) -> dict[
     }
 
 
+OBJECTIVE = ObjectiveSpec(
+    "theorem-suggestions-v1",
+    criteria={
+        "candidates": "candidates-v1",
+        "quotes": "quotes-v1",
+        "objections": "objections-v1",
+    },
+    diagnostics={"same_library": "same-library-v1"},
+    constraints=("known-outcomes-v1",),
+    preferences=("clarify-first-v1",),
+)
+POLICY = "resolution-v1"
+BLOCKING = ("candidate", "theorem_quote", "declaration_quote")
+OBJECTION = "critic-objection-v1"
+RULING = "ruling-v1"  # A person's answer to an objection. Its subject is the objection.
+
+
+def ruled(objection: Observation, observations: Iterable[Observation]) -> str:
+    """Return "dismissed" or "upheld", or "open" until a person rules on an objection.
+
+    Any number of agents may disagree with an objection: their opinions don't settle it.
+    """
+    rulings = {
+        item.assessment
+        for item in observations
+        if item.kind == RULING and item.subject == objection.identity
+    }
+    return str(rulings.pop()) if len(rulings) == 1 else "open"
+
+
+def open_objections(observations: Collection[Observation]) -> list[Observation]:
+    return [
+        item
+        for item in observations
+        if item.kind == OBJECTION and ruled(item, observations) == "open"
+    ]
+
+
+def qualify(
+    suggestions: Iterable[Mapping[str, Any]], observations: Collection[Observation]
+) -> list[Row]:
+    """Accept, dispute or refuse each suggestion, beside the suggestion itself."""
+    rows = []
+    for suggestion in suggestions:
+        failed = [rule for rule in BLOCKING if not suggestion["checks"][rule]]
+        objections = {
+            item.identity: ruled(item, observations)
+            for item in observations
+            if item.kind == OBJECTION and item.subject == suggestion["id"]
+        }
+        if failed or "upheld" in objections.values():
+            status = "refused"
+        else:
+            status = "disputed" if "open" in objections.values() else "accepted"
+        rows.append(
+            {
+                "id": suggestion["id"],
+                "status": status,
+                "failed_checks": failed,
+                "objections": objections,
+            }
+        )
+    return rows
+
+
+def passes(*rules: str) -> Callable[[Any, Collection[Observation]], bool | None]:
+    """Check rules on every suggestion. Without a suggestion, nothing is established."""
+
+    def evaluate(output: Any, observations: Collection[Observation]) -> bool | None:
+        rows = output["suggestions"]
+        return all(row["checks"][rule] for row in rows for rule in rules) if rows else None
+
+    return evaluate
+
+
+def unopposed(output: Any, observations: Collection[Observation]) -> bool | None:
+    """Whether every objection was dismissed. An open one leaves the question open."""
+    rows = qualify(output["suggestions"] or (), observations)
+    rulings = {ruling for row in rows for ruling in row["objections"].values()}
+    if "upheld" in rulings:
+        return False
+    return None if "open" in rulings or not rows else True
+
+
+RULES = {
+    "candidates-v1": passes("candidate"),
+    "quotes-v1": passes("theorem_quote", "declaration_quote"),
+    "same-library-v1": passes("same_library"),
+    "objections-v1": unopposed,
+    "answered-v1": lambda output, observations: output not in (None, "", {}),
+    # Another model call could repeat, and bill twice, one whose outcome is unknown.
+    "known-outcomes-v1": lambda context, action: not (context.uncertain and action.reserves),
+    "clarify-first-v1": lambda context, action: action.reserves is not None,
+}
+
+
+def propose(
+    context: DecisionContext,
+    suggestions: Collection[Mapping[str, Any]],
+    dispute: str,
+    arbiter: Group | None = None,
+) -> tuple[Action, ...]:
+    """Say what a run can do with its suggestions.
+
+    Args:
+        context: What the run knows.
+        suggestions: What the model submitted.
+        dispute: With an open objection, "wait" for a ruling, or deliver what is "partial".
+        arbiter: The request for advice that the run can still make, if any.
+    """
+    if not suggestions:
+        return (Action("abstain", "The model suggested nothing."),)
+    disputes = open_objections(context.observations)
+    if not disputes:
+        evidence = tuple(item.identity for item in context.observations)
+        return (Action("deliver", "No objection is open.", evidence),)
+    evidence = tuple(item.identity for item in disputes)
+    actions = [
+        Action("wait", "An open objection needs a ruling.", evidence, wait=True)
+        if dispute == "wait"
+        else Action("deliver_partially", "Disputed suggestions keep their status.", evidence)
+    ]
+    if arbiter:
+        actions.append(Action("ask_arbiter", "Advice may help to rule.", evidence, arbiter))
+    return tuple(actions)
+
+
 def parse_call(text: str, tools: Collection[str]) -> Row:
     """Find the one JSON object that names a tool, whatever the model wrote around it."""
     calls = []
@@ -355,6 +492,7 @@ class Driver:
     """Runs the tool that the model asks for, until it submits and a person decides."""
 
     identity = "theorem-agent-v1"
+    objective = OBJECTIVE
 
     def choose(self, state: State, tools: tuple[str, ...]) -> str | None:
         if state["suggestions"] is None:
@@ -384,4 +522,5 @@ def make_runner(
             "ask_model": ActionPolicy.AUTOMATIC,
             "record_decisions": ActionPolicy.APPROVAL,
         },
+        rules=RULES,
     )

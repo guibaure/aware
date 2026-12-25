@@ -1,9 +1,10 @@
 """Persist isolated children, explicit grants and ordered joins."""
 
 import json
+import sqlite3
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from aware.contracts import WorkflowTool
@@ -14,9 +15,12 @@ from aware.execution import (
     OperationResult,
     PendingOperation,
     Session,
+    budget,
     digest,
     encode,
+    own_observations,
 )
+from aware.objectives import Acceptance, ObjectiveSpec, unassessed
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,7 @@ class DelegationSpec:
         inputs: The only context that the child receives.
         capabilities: What its operations may use: "model", "local" or both.
         budget: The calls reserved for it.
+        objective: What it must achieve. It inherits the constraints of its parent.
         output_contract: Versioned name of the validator that its output must pass. "json-v1"
             accepts any JSON value.
     """
@@ -46,6 +51,7 @@ class DelegationSpec:
     inputs: Any
     capabilities: tuple[str, ...]
     budget: BudgetGrant
+    objective: ObjectiveSpec
     output_contract: str = "json-v1"
 
 
@@ -58,12 +64,29 @@ class ChildResult:
         status: "completed", "failed" or "cancelled".
         output: The proposal, or None.
         diagnostic: Why the child failed.
+        observations: Identities of its observations. `Session.observations` returns them to
+            its parent.
+        acceptance: Whether the output achieves the objective of the child.
     """
 
     run_id: str
     status: str
     output: Any
     diagnostic: str = ""
+    observations: tuple[str, ...] = ()
+    acceptance: Acceptance = field(default_factory=Acceptance)
+
+    @classmethod
+    def decode(cls, saved: str) -> "ChildResult":
+        """Read the result of a closed child."""
+        fields = json.loads(saved)
+        return cls(
+            **{
+                **fields,
+                "observations": tuple(fields.get("observations", ())),
+                "acceptance": Acceptance(**fields.get("acceptance", {})),
+            }
+        )
 
 
 @dataclass(frozen=True)
@@ -71,6 +94,11 @@ class JoinResult:
     """Children in declaration order."""
 
     children: tuple[ChildResult, ...]
+
+    @property
+    def observations(self) -> tuple[str, ...]:
+        """Identities of the observations of every child."""
+        return tuple(identity for child in self.children for identity in child.observations)
 
 
 @dataclass(frozen=True)
@@ -81,15 +109,53 @@ class ResolutionResult:
         retained: The accepted child runs.
         disputed: The contested ones, each with its `run_id` and the evidence against it.
         justification: Why the proposals were divided this way.
+        decision: Location of the saved decision that it applies, if any.
+        contradictions: Identities of the observations that it leaves unresolved.
     """
 
     retained: tuple[str, ...]
     disputed: tuple[Any, ...]
     justification: str
+    decision: str = ""
+    contradictions: tuple[str, ...] = ()
 
 
 def delegate(parent: Session, group: str, specs: tuple[DelegationSpec, ...]) -> tuple[str, ...]:
-    """Reserve calls and publish child manifests together."""
+    """Reserve calls and publish child manifests together.
+
+    Raises:
+        ValueError: If a specification is unusable, for example because its objective needs an
+            unknown rule, or if the group was delegated differently.
+        RuntimeError: If the parent has too few calls left.
+    """
+    children = prepare(parent, group, specs)
+    ids = tuple(children)
+    with parent.journal.transaction() as db:
+        rows = db.execute(
+            "select child,manifest from links join runs on child=id "
+            "where parent=? and name=? order by position",
+            (parent.key, group),
+        ).fetchall()
+        if rows:
+            if [(key, _grant(old)) for key, old in rows] != [
+                (key, _grant(new)) for key, new in children.items()
+            ]:
+                raise ValueError("Delegation changed")
+            return ids
+    with parent.change(group, "waiting_children") as db:
+        if sum(budget(db, parent.key)) + calls(specs) > parent.settings["max_model_calls"]:
+            raise RuntimeError("Insufficient grant")
+        reserve(db, parent, group, specs, children)
+    return ids
+
+
+def calls(specs: tuple[DelegationSpec, ...]) -> int:
+    """Count the calls that a group would reserve."""
+    return sum(spec.budget.calls for spec in specs)
+
+
+def prepare(parent: Session, group: str, specs: tuple[DelegationSpec, ...]) -> dict[str, str]:
+    """Validate a group, and return the manifest of each child by its identifier."""
     config = parent.settings
     if not group.strip() or not specs or config["max_depth"] < 1:
         raise ValueError("Invalid delegation depth or group")
@@ -103,6 +169,7 @@ def delegate(parent: Session, group: str, specs: tuple[DelegationSpec, ...]) -> 
             or not set(spec.capabilities) <= set(config.get("capabilities", ["model", "local"]))
         ):
             raise ValueError("Invalid grant")
+        spec.objective.require(parent.journal.rules)
         settings = {
             **{k: v for k, v in config.items() if k not in ("context", "output_contract")},
             "max_model_calls": spec.budget.calls,
@@ -111,45 +178,32 @@ def delegate(parent: Session, group: str, specs: tuple[DelegationSpec, ...]) -> 
             "context": spec.inputs,
             "output_contract": spec.output_contract,
         }
-        manifests.append(encode(vars(ExecutionManifest(spec.target, settings, {}))))
-    ids = tuple(digest([parent.key, group, i]) for i in range(len(specs)))
-    with parent.journal.transaction() as db:
-        rows = db.execute(
-            "select child,manifest from links join runs on child=id "
-            "where parent=? and name=? order by position",
-            (parent.key, group),
-        ).fetchall()
-        if rows:
-            if [(key, _grant(old)) for key, old in rows] != [
-                (key, _grant(new)) for key, new in zip(ids, manifests, strict=True)
-            ]:
-                raise ValueError("Delegation changed")
-            return ids
-    with parent.change(group, "waiting_children") as db:
-        if db.execute(
-            "select 1 from links where child=? and result is not null", (parent.key,)
-        ).fetchone():
-            raise RuntimeError("Closed child")
-        reserved = db.execute(
-            "select coalesce(sum(grant_calls),0) from links where parent=?", (parent.key,)
-        ).fetchone()[0]
-        used = db.execute("select calls from runs where id=?", (parent.key,)).fetchone()[0]
-        if used + reserved + sum(s.budget.calls for s in specs) > config["max_model_calls"]:
-            raise RuntimeError("Insufficient grant")
-        for i, key in enumerate(ids):
-            db.execute("insert into runs values(?,?,0,0,0,NULL)", (key, manifests[i]))
-            db.execute(
-                "insert into links values(?,?,?,?,?,NULL)",
-                (parent.key, group, i, key, specs[i].budget.calls),
-            )
-    return ids
+        objective = spec.objective.within(parent.objective)
+        manifests.append(encode(asdict(ExecutionManifest(spec.target, settings, {}, objective))))
+    return {digest([parent.key, group, i]): saved for i, saved in enumerate(manifests)}
+
+
+def reserve(
+    db: sqlite3.Connection,
+    parent: Session,
+    group: str,
+    specs: tuple[DelegationSpec, ...],
+    children: Mapping[str, str],
+) -> None:
+    """Create a prepared group inside the transaction of the caller, who checks the budget."""
+    for position, (spec, (key, manifest)) in enumerate(zip(specs, children.items(), strict=True)):
+        db.execute("insert into runs values(?,?,0,0,0,NULL,NULL)", (key, manifest))
+        db.execute(
+            "insert into links values(?,?,?,?,?,NULL)",
+            (parent.key, group, position, key, spec.budget.calls),
+        )
 
 
 def _grant(manifest: str) -> str:
     """Keep what a delegation fixes, without the policies that a parent can still change."""
     doc = json.loads(manifest)
     settings = {k: v for k, v in doc["settings"].items() if k not in INHERITED}
-    return encode([doc["definition"], settings])
+    return encode([doc["definition"], settings, doc["objective"]])
 
 
 def child_session(parent: Session, key: str) -> Session:
@@ -161,7 +215,11 @@ def child_session(parent: Session, key: str) -> Session:
         ).fetchone()
         if not row:
             raise PermissionError
-    return parent.journal.open(key, ExecutionManifest(**json.loads(row[0])))
+        if not db.execute(
+            "select 1 from runs where id=? and generation=?", (parent.key, parent.generation)
+        ).fetchone():
+            raise RuntimeError("Stale owner")
+        return parent.journal.open(key, ExecutionManifest.decode(row[0]))
 
 
 def finish(child: Session, output: Any, contracts: Contracts | None = None) -> None:
@@ -177,7 +235,7 @@ def finish(child: Session, output: Any, contracts: Contracts | None = None) -> N
             output. The child then stays open.
     """
     validate = _validator(child.settings.get("output_contract", "json-v1"), contracts)
-    _close(child, ChildResult(child.key, "completed", validate(output)))
+    _close(child, "completed", validate(output), "", child.assess)
 
 
 def _validator(name: str, contracts: Contracts | None) -> Callable[[Any], Any]:
@@ -194,36 +252,37 @@ def fail(child: Session, diagnostic: str) -> None:
     """
     if not diagnostic.strip():
         raise ValueError("Missing diagnostic")
-    _close(child, ChildResult(child.key, "failed", None, diagnostic))
+    _close(child, "failed", None, diagnostic, lambda _: unassessed(child.objective))
 
 
-def _close(child: Session, result: ChildResult) -> None:
-    value = encode(asdict(result))
+def _close(
+    child: Session, status: str, output: Any, diagnostic: str, judge: Callable[[Any], Acceptance]
+) -> None:
     with child.journal.transaction() as db:
         row = db.execute("select result from links where child=?", (child.key,)).fetchone()
         if not row:
             raise ValueError("Not a child")
-        if row[0] == value:
-            return
-    with child.change("finish", "child_result") as db:
-        if (
-            result.status == "completed"
-            and db.execute(
-                "select 1 from operations where run=? and output is null", (child.key,)
-            ).fetchone()
-        ):
-            raise RuntimeError("Pending operation")
-        if db.execute(
-            "select 1 from links where parent=? and result is null", (child.key,)
-        ).fetchone():
-            raise RuntimeError("Pending children")
-        if not db.execute(
-            "update links set result=?,grant_calls=(select calls from runs where id=?) + "
-            "(select coalesce(sum(grant_calls),0) from links where parent=?) "
-            "where child=? and result is null",
-            (value, child.key, child.key, child.key),
-        ).rowcount:
-            raise RuntimeError("Child already closed")
+        if row[0] is not None:
+            saved = ChildResult.decode(row[0])
+            if encode([saved.status, saved.output, saved.diagnostic]) == encode(
+                [status, output, diagnostic]
+            ):
+                return
+        with child.change("finish", "child_result"):
+            if status == "completed" and child.pending(db):
+                raise RuntimeError("Pending operation")
+            if db.execute(
+                "select 1 from links where parent=? and result is null", (child.key,)
+            ).fetchone():
+                raise RuntimeError("Pending children")
+            observed = tuple(own_observations(db, child.key))
+            result = ChildResult(child.key, status, output, diagnostic, observed, judge(output))
+            db.execute(
+                "update links set result=?,grant_calls=(select calls from runs where id=?) + "
+                "(select coalesce(sum(grant_calls),0) from links where parent=?) "
+                "where child=?",
+                (encode(asdict(result)), child.key, child.key, child.key),
+            )
 
 
 def join(parent: Session, group: str) -> JoinResult | None:
@@ -237,7 +296,7 @@ def join(parent: Session, group: str) -> JoinResult | None:
         raise KeyError(group)
     if any(row[0] is None for row in rows):
         return None
-    return JoinResult(tuple(ChildResult(**json.loads(row[0])) for row in rows))
+    return JoinResult(tuple(ChildResult.decode(row[0]) for row in rows))
 
 
 def settle(
@@ -257,8 +316,8 @@ def settle(
 
     Raises:
         OperationPendingError: If the application hasn't decided yet.
-        ValueError: If a proposal is missing, repeated or unknown, or if nothing justifies the
-            resolution.
+        ValueError: If a proposal is missing, repeated or unknown, if nothing justifies the
+            resolution, or if it names an unknown decision or observation.
     """
     children = sorted(child.run_id for child in joined.children)
     completed = {child.run_id for child in joined.children if child.status == "completed"}
@@ -275,11 +334,26 @@ def settle(
             raise ValueError("Retain or dispute each proposal once, with a justification")
         if not completed.issuperset(raw["retained"]):
             raise ValueError("Cannot retain a child without a proposal")
-        return {key: raw[key] for key in ("retained", "disputed", "justification")}
+        resolution = asdict(ResolutionResult(**raw))
+        known = {item.identity for item in session.observations()}
+        with session.journal.transaction() as db:
+            if not known.issuperset(resolution["contradictions"]) or (
+                resolution["decision"]
+                and not db.execute(
+                    "select 1 from decisions where run=? and location=?",
+                    (session.key, resolution["decision"]),
+                ).fetchone()
+            ):
+                raise ValueError("Unknown decision or observation")
+        return resolution
 
     saved = session.perform(location, asdict(joined), execute, validate)
     return ResolutionResult(
-        tuple(saved["retained"]), tuple(saved["disputed"]), saved["justification"]
+        tuple(saved["retained"]),
+        tuple(saved["disputed"]),
+        saved["justification"],
+        saved["decision"],
+        tuple(saved["contradictions"]),
     )
 
 

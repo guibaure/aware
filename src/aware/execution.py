@@ -3,15 +3,25 @@
 import hashlib
 import json
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from functools import cached_property
 from pathlib import Path
 from threading import local
 from typing import Any, Protocol, cast
 from uuid import uuid4
 
 from aware.config import validate_option
+from aware.objectives import (
+    Acceptance,
+    DecisionContext,
+    ObjectiveSpec,
+    Observation,
+    Rules,
+    assess,
+)
 
 # Settings that `Session.configure` can change. Children inherit all but the call budget.
 INHERITED = ("approval_policy", "uncertain_policy", "max_steps", "max_attempts")
@@ -30,11 +40,18 @@ def digest(value: object) -> str:
 
 @dataclass(frozen=True)
 class ExecutionManifest:
-    """Capture configuration and component revisions."""
+    """Capture the objective, the configuration and the component revisions."""
 
     definition: str
     settings: dict[str, Any]
     origins: dict[str, str]
+    objective: ObjectiveSpec
+
+    @classmethod
+    def decode(cls, saved: str) -> "ExecutionManifest":
+        """Read the manifest of a saved run."""
+        fields = json.loads(saved)
+        return cls(**{**fields, "objective": ObjectiveSpec(**fields["objective"])})
 
 
 @dataclass(frozen=True)
@@ -67,6 +84,10 @@ class OperationPendingError(RuntimeError):
     """The executor has deferred completion of this attempt."""
 
 
+class UncertainOperationError(RuntimeError):
+    """A call was sent, and nobody knows its outcome. Reconcile it, or authorise another."""
+
+
 class _OperationChangedError(RuntimeError):
     """Another caller advanced the operation just before a new attempt."""
 
@@ -80,17 +101,27 @@ class Executor(Protocol):
 
 
 class Journal:
-    """Single coordinator with optimistic ownership and write-ahead intents."""
+    """Single coordinator with optimistic ownership and write-ahead intents.
 
-    def __init__(self, path: Path):
+    Args:
+        path: The database. It is created if it doesn't exist.
+        rules: What the objectives of its runs name. A run whose objective needs another rule
+            can't start.
+
+    Raises:
+        ValueError: If the file isn't a journal of this version.
+    """
+
+    def __init__(self, path: Path, rules: Rules | None = None):
         self._local = local()
         self.path = path
+        self.rules = dict(rules or {})
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
                 if (
                     db.execute("pragma application_id").fetchone()[0] != 145612
-                    or db.execute("pragma user_version").fetchone()[0] != 3
+                    or db.execute("pragma user_version").fetchone()[0] != 4
                 ):
                     raise ValueError("Incompatible execution database")
         else:
@@ -98,7 +129,8 @@ class Journal:
                 db.executescript("""
                 BEGIN IMMEDIATE;
                 CREATE TABLE runs(id TEXT PRIMARY KEY,
-                    manifest TEXT,generation INTEGER,revision INTEGER,calls INTEGER,state TEXT);
+                    manifest TEXT,generation INTEGER,revision INTEGER,calls INTEGER,state TEXT,
+                    acceptance TEXT);
                 CREATE TABLE operations(run TEXT,
                     location TEXT,input TEXT,attempt TEXT,raw TEXT,output TEXT,
                     PRIMARY KEY(run,location));
@@ -111,7 +143,10 @@ class Journal:
                     kind TEXT,PRIMARY KEY(run,revision));
                 CREATE TABLE policy_changes(run TEXT,revision INTEGER,reason TEXT,
                     previous TEXT,current TEXT,PRIMARY KEY(run,revision));
-                CREATE TABLE lineage(run TEXT PRIMARY KEY,predecessor TEXT);
+                CREATE TABLE lineage(run TEXT PRIMARY KEY,predecessor TEXT,reason TEXT);
+                CREATE TABLE observations(run TEXT,id TEXT,data TEXT,PRIMARY KEY(run,id));
+                CREATE TABLE decisions(run TEXT,location TEXT,occurrence INTEGER,data TEXT,
+                    PRIMARY KEY(run,location,occurrence));
                 CREATE TABLE requests(role TEXT,id TEXT,fingerprint TEXT,response TEXT,
                     PRIMARY KEY(role,id));
                 CREATE TABLE deliveries(attempt TEXT PRIMARY KEY,owner TEXT,
@@ -124,15 +159,30 @@ class Journal:
                 CREATE TABLE transitions(run TEXT,revision INTEGER,data TEXT,
                     PRIMARY KEY(run,revision));
                 PRAGMA application_id=145612;
-                PRAGMA user_version=3;
+                PRAGMA user_version=4;
                 COMMIT;""")
+
+    @property
+    def active(self) -> bool:
+        """Whether this thread has a transaction open."""
+        return getattr(self._local, "connection", None) is not None
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Serialise only local mutations."""
+        """Serialise only local mutations. A nested transaction that fails is undone alone.
+
+        If the outer one fails, open again the sessions that were opened or changed inside it.
+        """
         active = getattr(self._local, "connection", None)
         if active is not None:
-            yield active
+            active.execute("savepoint nested")
+            try:
+                yield active
+            except BaseException:
+                active.execute("rollback to nested")
+                raise
+            finally:
+                active.execute("release nested")
             return
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("begin immediate")
@@ -166,12 +216,16 @@ class Journal:
 
         After `Session.configure`, the original manifest still opens the run. The session then
         uses the audited settings.
+
+        Raises:
+            ValueError: If the manifest has changed, or if its objective needs an unknown rule.
         """
         if not key.strip() or not manifest.definition.strip():
             raise ValueError("A run and definition identity are required")
-        frozen = encode(vars(manifest))
+        manifest.objective.require(self.rules)
+        frozen = encode(asdict(manifest))
         with self.transaction() as db:
-            db.execute("insert or ignore into runs values(?,?,0,0,0,NULL)", (key, frozen))
+            db.execute("insert or ignore into runs values(?,?,0,0,0,NULL,NULL)", (key, frozen))
             (current,) = db.execute("select manifest from runs where id=?", (key,)).fetchone()
             original = db.execute(
                 "select previous from policy_changes where run=? order by revision limit 1", (key,)
@@ -183,6 +237,124 @@ class Journal:
                 (key,),
             ).fetchone()
             return Session(self, key, row[0], row[1], json.loads(current)["settings"])
+
+    def fork(
+        self, predecessor: str, key: str, manifest: ExecutionManifest, *, reason: str
+    ) -> "Session":
+        """Start a run that replaces another one, or open it again.
+
+        Use it when the objective, a prompt or a policy changes. The replaced run is cancelled
+        if it could still progress. It keeps its manifest, its observations and its decisions,
+        and none of its operations starts again. Linked runs share one budget: the calls of each
+        count against the limit of the others. For an independent repetition with its own
+        budget, use `Session.rerun`.
+
+        Args:
+            predecessor: The run to replace. It can't be a child.
+            key: Identifier of the new run.
+            manifest: What changes, and what stays the same.
+            reason: Why the run was replaced.
+
+        Raises:
+            RuntimeError: If `key` is already another run.
+            ValueError: If the reason is missing, if the predecessor is a child or doesn't
+                exist, or if the saved link or manifest differs.
+        """
+        if not reason.strip():
+            raise ValueError("Missing reason")
+        with self.transaction() as db:
+            link = db.execute(
+                "select predecessor,reason from lineage where run=?", (key,)
+            ).fetchone()
+            if link is None:
+                if db.execute("select 1 from runs where id=?", (key,)).fetchone():
+                    raise RuntimeError("Run already exists")
+                row = db.execute(
+                    "select revision from runs where id=? and id not in (select child from links)",
+                    (predecessor,),
+                ).fetchone()
+                if not row:
+                    raise ValueError("Expected a run other than a child")
+                if not db.execute(
+                    "select 1 from events where run=? and kind in ('terminal','cancelled')",
+                    (predecessor,),
+                ).fetchone():
+                    self.resume(predecessor, row[0]).cancel()
+                db.execute("insert into lineage values (?,?,?)", (key, predecessor, reason))
+            elif link != (predecessor, reason):
+                raise ValueError("Run lineage changed")
+            return self.open(key, manifest)
+
+
+def budget(db: sqlite3.Connection, key: str) -> tuple[int, int]:
+    """Count the calls sent, and those reserved, by a run and the runs linked to it.
+
+    A closed child counts for the calls that it made, and an open one for its whole grant.
+    """
+    row = db.execute(
+        """with recursive ancestry(id) as (
+          select ? union
+          select predecessor from lineage join ancestry on run=id where reason is not null),
+        linked(id) as (
+          select id from ancestry union
+          select run from lineage join linked on predecessor=id where reason is not null)
+        select
+          (select coalesce(sum(calls),0) from runs where id in (select id from linked))
+          + (select coalesce(sum(grant_calls),0) from links
+             where parent in (select id from linked) and result is not null),
+          (select coalesce(sum(grant_calls),0) from links
+             where parent in (select id from linked) and result is null)
+          + (select count(*) from operations
+             where run in (select id from linked) and attempt is null
+             and json_extract(input,'$[1]')=1
+             and not exists (select 1 from links where child=run and result is not null)
+             and not exists (select 1 from events
+               where run=operations.run and kind in ('cancelled','terminal')))
+        """,
+        (key,),
+    ).fetchone()
+    return row[0], row[1]
+
+
+def own_observations(db: sqlite3.Connection, key: str) -> list[str]:
+    """Identify what a run observed itself, which is what its parent can read."""
+    rows = db.execute("select id from observations where run=? order by rowid", (key,))
+    return [row[0] for row in rows]
+
+
+def require_same_inputs(
+    db: sqlite3.Connection, run: str, predecessor: str, depends: tuple[str, ...] | None
+) -> None:
+    """Check that content of a replaced run is still valid for the run that replaces it.
+
+    Raises:
+        PermissionError: If `run` doesn't replace `predecessor`.
+        ValueError: If a dependency has changed, or if the manifests or the inputs of a client
+            differ and nobody states what the content depends on.
+    """
+    if not db.execute(
+        "select 1 from lineage where run=? and predecessor=?", (run, predecessor)
+    ).fetchone():
+        raise PermissionError("The content doesn't belong to the replaced run")
+    old, new = (
+        db.execute(
+            "select manifest,input from runs left join controls on run=id where id=?", (key,)
+        ).fetchone()
+        for key in (predecessor, run)
+    )
+    if depends is None:
+        if old == new:
+            return
+        raise ValueError("The runs differ: state the dependencies, or produce it again")
+    old, new = (
+        {**json.loads(manifest), **json.loads(manifest)["settings"], "input": given}
+        for manifest, given in (old, new)
+    )
+    changed = [
+        name for name in depends if name not in old or name not in new or old[name] != new[name]
+    ]
+    if changed:
+        raise ValueError(f"Changed dependencies: {', '.join(changed)}")
 
 
 def record_receipt(db: sqlite3.Connection, attempt: str, reply: OperationResult) -> None:
@@ -206,6 +378,13 @@ class Session:
     settings: dict[str, Any]
 
     retry_pending: bool = False
+
+    @cached_property
+    def objective(self) -> ObjectiveSpec:
+        """What the current step must achieve. A run starts with the objective of its manifest."""
+        with self.journal.transaction() as db:
+            (saved,) = db.execute("select manifest from runs where id=?", (self.key,)).fetchone()
+        return ExecutionManifest.decode(saved).objective
 
     @contextmanager
     def change(self, location: str, kind: str) -> Iterator[sqlite3.Connection]:
@@ -289,36 +468,246 @@ class Session:
         db.execute("update runs set manifest=? where id=?", (updated, key))
         return dict(manifest["settings"])
 
-    def complete(self, output: Any, *, location: str | None = None) -> None:
-        """Seal a root after its operations and child runs have finished."""
+    def complete(self, output: Any, *, location: str | None = None) -> Acceptance:
+        """Seal a root after its operations and child runs have finished.
+
+        Returns:
+            Whether the output achieves the objective. An unmet criterion doesn't prevent the
+            completion.
+        """
         with self.change("control", "terminal") as db:
-            if db.execute(
-                "select 1 from operations where run=? and output is null union all "
-                "select 1 from links where child=? or (parent=? and result is null)",
-                (self.key, self.key, self.key),
-            ).fetchone():
+            if (
+                self.pending(db)
+                or db.execute(
+                    "select 1 from links where child=? or (parent=? and result is null)",
+                    (self.key, self.key),
+                ).fetchone()
+            ):
                 raise RuntimeError("Expected a root with no pending work")
             if location is not None:
                 db.execute(
                     "insert into operations values(?,?,?,NULL,?,?)",
                     (self.key, location, encode([output, False]), encode(output), encode(output)),
                 )
-            db.execute("update runs set state=? where id=?", (encode(output), self.key))
+            acceptance = self.assess(output)
+            db.execute(
+                "update runs set state=?,acceptance=? where id=?",
+                (encode(output), encode(asdict(acceptance)), self.key),
+            )
+        return acceptance
+
+    def pending(self, db: sqlite3.Connection) -> bool:
+        """Whether an operation lacks its output.
+
+        A decided operation that wasn't sent before the deadline is abandoned.
+        """
+        return bool(
+            db.execute(
+                "select 1 from operations where run=? and output is null "
+                "and (attempt is not null or not ?)",
+                (self.key, self.late()),
+            ).fetchone()
+        )
+
+    def late(self) -> bool:
+        """Whether the deadline of the run has passed."""
+        deadline = self.settings.get("deadline")
+        return deadline is not None and time.time() >= deadline
+
+    def assess(self, output: Any) -> Acceptance:
+        """Judge an output against the objective and the observations, without running anything.
+
+        Raises:
+            ValueError: If the journal lacks a rule of the objective.
+        """
+        self.objective.require(self.journal.rules)
+        return assess(
+            self.objective, json.loads(encode(output)), self.observations(), self.journal.rules
+        )
+
+    def record(self, location: str, output: Any) -> None:
+        """Save what the application already holds, such as an answer, as a completed operation.
+
+        Raises:
+            RuntimeError: If the run has reached its step limit.
+            ValueError: If this location holds something else, or if the journal lacks a rule of
+                the objective.
+        """
+        # An object can't be mistaken for the input of `perform`, which is a list.
+        given, saved, attempt = encode({"recorded": output}), encode(output), uuid4().hex
+        self.objective.require(self.journal.rules)
+        with self.journal.transaction() as db:
+            row = db.execute(
+                "select input from operations where run=? and location=?", (self.key, location)
+            ).fetchone()
+            if row:
+                if row[0] != given:
+                    raise ValueError("Operation input changed")
+                return
+            with self.change(location, "recorded"):
+                (steps,) = db.execute(
+                    "select count(*) from operations where run=?", (self.key,)
+                ).fetchone()
+                if steps >= self.settings["max_steps"]:
+                    raise RuntimeError("Step limit")
+                db.execute(
+                    "insert into attempts values(?,?,?,?,?)",
+                    (attempt, self.key, location, saved, encode({})),
+                )
+                db.execute(
+                    "insert into operations values(?,?,?,?,?,?)",
+                    (self.key, location, given, attempt, saved, saved),
+                )
+
+    def observe(
+        self,
+        kind: str,
+        subject: str,
+        artifact: Any,
+        *,
+        source: str,
+        assessment: str | None = None,
+        limits: tuple[str, ...] = (),
+    ) -> Observation:
+        """Save a qualified result once. `Observation` describes the arguments.
+
+        To qualify an observation, observe again with its identity as the subject.
+
+        Raises:
+            ValueError: If the source is neither a completed operation nor a closed child.
+        """
+        if not kind.strip() or not subject.strip():
+            raise ValueError("An observation requires a kind and a subject")
+        saved = json.loads(encode([kind, subject, artifact, self.key, source, assessment, limits]))
+        observation = Observation(digest(saved), *saved)
+        with self.journal.transaction() as db:
+            if db.execute(
+                "select 1 from observations where run=? and id=?", (self.key, observation.identity)
+            ).fetchone():
+                return observation
+        with self.change(source, "observed:" + kind) as db:
+            if not db.execute(
+                "select 1 from operations where run=? and location=? and output is not null "
+                "union all select 1 from links where parent=? and child=? and result is not null",
+                (self.key, source, self.key, source),
+            ).fetchone():
+                raise ValueError("Unknown source")
+            self._keep(db, observation)
+        return observation
+
+    def _keep(self, db: sqlite3.Connection, observation: Observation) -> None:
+        db.execute(
+            "insert into observations values(?,?,?)",
+            (self.key, observation.identity, encode(asdict(observation))),
+        )
+
+    def observations(self) -> tuple[Observation, ...]:
+        """Return the observations of this run, then those of its closed direct children."""
+        with self.journal.transaction() as db:
+            rows = db.execute(
+                "select data from observations where run=? or run in "
+                "(select child from links where parent=? and result is not null) order by "
+                "coalesce((select rowid from links where child=run and parent=?),0),rowid",
+                (self.key, self.key, self.key),
+            ).fetchall()
+        return tuple(Observation(**json.loads(row[0])) for row in rows)
+
+    def replaces(self) -> tuple[str, str] | None:
+        """Return the run that this one replaces, and why, or None."""
+        with self.journal.transaction() as db:
+            row = db.execute(
+                "select predecessor,reason from lineage where run=? and reason is not null",
+                (self.key,),
+            ).fetchone()
+        return cast("tuple[str, str] | None", row)
+
+    def previous_observations(self) -> tuple[Observation, ...]:
+        """Return those of the run that this one replaces. Call `adopt` to rely on one."""
+        with self.journal.transaction() as db:
+            rows = db.execute(
+                "select data from observations join lineage on observations.run=predecessor "
+                "where lineage.run=? and reason is not null order by observations.rowid",
+                (self.key,),
+            ).fetchall()
+        return tuple(Observation(**json.loads(row[0])) for row in rows)
+
+    def adopt(self, identity: str, depends: tuple[str, ...] | None = None) -> Observation:
+        """Reuse an observation of the run that this one replaces. It keeps its provenance.
+
+        Args:
+            identity: Which observation.
+            depends: What it depends on: "definition", "objective", "input" for the input of a
+                client, or names of settings. They must not have changed. Omit it only if
+                nothing has.
+
+        Raises:
+            PermissionError: If the replaced run didn't have this observation, or if this run is
+                an independent repetition.
+            ValueError: If a dependency has changed or is unknown.
+        """
+        with self.journal.transaction() as db:
+            row = db.execute(
+                "select data,predecessor from observations join lineage "
+                "on observations.run=predecessor "
+                "where lineage.run=? and id=? and reason is not null",
+                (self.key, identity),
+            ).fetchone()
+            if not row:
+                raise PermissionError("The observation doesn't belong to the replaced run")
+            require_same_inputs(db, self.key, row[1], depends)
+            observation = Observation(**json.loads(row[0]))
+            if db.execute(
+                "select 1 from observations where run=? and id=?", (self.key, identity)
+            ).fetchone():
+                return observation
+        with self.change("observations", "adopted:" + identity) as db:
+            self._keep(db, observation)
+        return observation
+
+    def context(self) -> DecisionContext:
+        """Gather what this run knows and may still spend."""
+        with self.journal.transaction() as db:
+            (manifest,) = db.execute("select manifest from runs where id=?", (self.key,)).fetchone()
+            used, reserved = budget(db, self.key)
+            uncertain = db.execute(
+                """with recursive tree(id) as (
+                  select ? union select child from links join tree on parent=tree.id
+                  union select predecessor from lineage join tree on run=tree.id
+                  where reason is not null)
+                select o.run,o.location,o.attempt from operations o join attempts a on a.id=attempt
+                where o.run in (select id from tree)
+                and o.output is null and o.raw is null and a.raw is null
+                order by o.run,o.location""",
+                (self.key,),
+            ).fetchall()
+            return DecisionContext(
+                self.key,
+                self.objective,
+                self.observations(),
+                digest(json.loads(manifest)),
+                tuple(self.settings.get("capabilities", ("model", "local"))),
+                self.settings["max_model_calls"],
+                used,
+                reserved,
+                tuple(uncertain),
+                self.settings.get("deadline"),
+                time.time(),
+            )
 
     def rerun(self, key: str) -> "Session":
-        """Create a fresh run linked to this immutable terminal result."""
+        """Create an independent repetition of this completed run, with its own budget."""
         with self.journal.transaction() as db:
             if (
                 not key.strip()
                 or not db.execute(
-                    "insert into runs select ?,manifest,1,0,0,NULL from runs where id=? "
+                    "insert into runs select ?,manifest,1,0,0,NULL,NULL from runs where id=? "
                     "and generation=? and revision=? and exists "
                     "(select 1 from events where run=runs.id and kind='terminal')",
                     (key, self.key, self.generation, self.revision),
                 ).rowcount
             ):
                 raise RuntimeError("Expected a terminal run")
-            db.execute("insert into lineage values (?,?)", (key, self.key))
+            db.execute("insert into lineage values (?,?,NULL)", (key, self.key))
             settings = json.loads(
                 db.execute("select manifest from runs where id=?", (key,)).fetchone()[0]
             )["settings"]
@@ -362,9 +751,10 @@ class Session:
         )
 
     def cancel(self) -> None:
-        """Fence the entire subtree while preserving attempts and outstanding charges.
+        """Fence the entire subtree and keep every attempt, including the uncertain ones.
 
-        A parent that joins a cancelled child receives a "cancelled" result.
+        A parent that joins a cancelled child receives a "cancelled" result, and recovers the
+        calls that the child never sent.
         """
         with self.change("control", "cancelled") as db:
             rows = db.execute(
@@ -380,10 +770,21 @@ class Session:
             ).fetchall()
             db.executemany("insert into events values(?,?,'control','cancelled')", rows)
             db.executemany(
-                "update links set result=? where child=? and result is null",
+                "update links set result=?,grant_calls="
+                "(with recursive tree(id) as (select links.child union all "
+                "select l.child from links l join tree on l.parent=tree.id) "
+                "select sum(calls) from runs where id in (select id from tree)) "
+                "where child=? and result is null",
                 [
                     (
-                        encode({"run_id": key, "status": "cancelled", "output": None}),
+                        encode(
+                            {
+                                "run_id": key,
+                                "status": "cancelled",
+                                "output": None,
+                                "observations": own_observations(db, key),
+                            }
+                        ),
                         key,
                     )
                     for key in (self.key, *(row[0] for row in rows))
@@ -445,6 +846,8 @@ class Session:
         if row and row[3] is not None:
             return json.loads(row[3])
         raw = None
+        if row and row[1] is None:
+            row = None  # A decision reserved this operation, and nothing was sent.
         if row:
             raw = row[2] if row[2] is not None else self._late_reply(location, row[1], retry)
             if raw is not None:
@@ -477,7 +880,7 @@ class Session:
         elif deferred and not retry:
             raise OperationPendingError(attempt)
         elif not retry and self.settings["uncertain_policy"] != "retry":
-            raise RuntimeError("Uncertain operation, no durable reply")
+            raise UncertainOperationError("Uncertain operation, no durable reply")
         return cast("str | None", raw)
 
     def _attempt(
@@ -492,9 +895,14 @@ class Session:
 
         `seen` is the attempt to replace and its unusable reply, as the caller read them.
         """
+        if self.journal.active:
+            raise RuntimeError("A call can't be sent inside a transaction")
         pair = (self.key, location)
         attempt = uuid4().hex
         with self.change(location, "intent") as db:
+            self.objective.require(self.journal.rules)
+            if model and self.late():
+                raise RuntimeError("Deadline passed")
             needed = "model" if model else "local"
             if needed not in self.settings.get("capabilities", [needed]):
                 raise PermissionError(f"Missing capability: {needed}")
@@ -514,20 +922,24 @@ class Session:
             if (
                 not n
                 and db.execute(
-                    "select count(*) from operations where run=?", (self.key,)
+                    "select count(*) from operations where run=? and location<>?", pair
                 ).fetchone()[0]
                 >= self.settings["max_steps"]
             ):
                 raise RuntimeError("Step limit")
-            if (
-                model
-                and not db.execute(
-                    "update runs set calls=calls+1 where id=? and calls+"
-                    "(select coalesce(sum(grant_calls),0) from links where parent=runs.id)<?",
-                    (self.key, self.settings["max_model_calls"]),
-                ).rowcount
-            ):
-                raise RuntimeError("Model call limit")
+            # A call replaces the reservation that a decision made for it.
+            reserved = db.execute(
+                "delete from operations where run=? and location=? and attempt is null "
+                "returning input",
+                pair,
+            ).fetchone()
+            if reserved and reserved[0] != payload:
+                raise ValueError("Operation input changed")
+            if model:
+                limit = self.settings["max_model_calls"]
+                if not reserved and sum(budget(db, self.key)) >= limit:
+                    raise RuntimeError("Model call limit")
+                db.execute("update runs set calls=calls+1 where id=?", (self.key,))
             db.execute(
                 "insert or replace into operations values(?,?,?,?,NULL,NULL)",
                 (*pair, payload, attempt),

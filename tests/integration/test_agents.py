@@ -19,13 +19,14 @@ from aware import (
 )
 from aware.config import resolve
 from aware.control import Control
+from tests.objectives import OBJECTIVE, RULES
 
-SPECS = tuple(DelegationSpec("task-v1", i, ("model",), BudgetGrant(2)) for i in range(2))
+SPECS = tuple(DelegationSpec("task-v1", i, ("model",), BudgetGrant(2), OBJECTIVE) for i in range(2))
 
 
 def start(tmp_path, **options):
-    journal = Journal(tmp_path / "operations.sqlite3")
-    manifest = ExecutionManifest("v1", *resolve(options, {}, None))
+    journal = Journal(tmp_path / "operations.sqlite3", RULES)
+    manifest = ExecutionManifest("v1", *resolve(options, {}, None), OBJECTIVE)
     return journal, manifest, journal.open("p", manifest)
 
 
@@ -50,10 +51,10 @@ def test_a_failed_child_reports_why_and_returns_unused_calls(tmp_path):
     assert (first.status, first.output, first.diagnostic) == ("failed", None, "no source found")
     assert (second.status, second.output) == ("completed", "yes")
     # The lost call stays charged, so two of the four calls are left.
-    extra = (DelegationSpec("task-v1", 2, ("model",), BudgetGrant(3)),)
+    extra = (DelegationSpec("task-v1", 2, ("model",), BudgetGrant(3), OBJECTIVE),)
     with pytest.raises(RuntimeError, match="grant"):
         delegate(parent, "more", extra)
-    delegate(parent, "more", (DelegationSpec("task-v1", 2, ("model",), BudgetGrant(2)),))
+    delegate(parent, "more", (DelegationSpec("task-v1", 2, ("model",), BudgetGrant(2), OBJECTIVE),))
 
 
 def test_a_cancelled_child_does_not_block_its_parent(tmp_path):
@@ -137,21 +138,23 @@ def test_a_change_of_policy_reaches_unfinished_children(tmp_path):
     assert [child.output for child in children] == ["first", "second"]
     with journal.transaction() as db:
         assert db.execute("select count(*) from policy_changes").fetchone() == (2,)
-    other = ExecutionManifest("v1", *resolve({"max_attempts": 9}, {}, None))
+    other = ExecutionManifest("v1", *resolve({"max_attempts": 9}, {}, None), OBJECTIVE)
     with pytest.raises(ValueError, match="manifest"):
         journal.open("p", other)
 
 
 def test_a_resumed_delegation_compares_json_values(tmp_path):
     _, _, parent = start(tmp_path)
-    delegate(parent, "g", (DelegationSpec("task-v1", True, ("model",), BudgetGrant(1)),))
+    delegate(parent, "g", (DelegationSpec("task-v1", True, ("model",), BudgetGrant(1), OBJECTIVE),))
     with pytest.raises(ValueError, match="Delegation changed"):
-        delegate(parent, "g", (DelegationSpec("task-v1", 1, ("model",), BudgetGrant(1)),))
+        delegate(
+            parent, "g", (DelegationSpec("task-v1", 1, ("model",), BudgetGrant(1), OBJECTIVE),)
+        )
 
 
 def test_an_output_must_respect_its_contract(tmp_path):
     _, _, parent = start(tmp_path)
-    spec = DelegationSpec("task-v1", 0, ("local",), BudgetGrant(0), "positive-v1")
+    spec = DelegationSpec("task-v1", 0, ("local",), BudgetGrant(0), OBJECTIVE, "positive-v1")
     outputs = [-1, 1]
 
     def positive(value):
@@ -172,7 +175,7 @@ def test_an_output_must_respect_its_contract(tmp_path):
 @pytest.mark.parametrize("granted", ["model", "local"])
 def test_a_child_uses_only_its_capabilities(tmp_path, granted):
     _, _, parent = start(tmp_path)
-    (key,) = delegate(parent, "g", (DelegationSpec("t", 0, (granted,), BudgetGrant(1)),))
+    (key,) = delegate(parent, "g", (DelegationSpec("t", 0, (granted,), BudgetGrant(1), OBJECTIVE),))
     child = child_session(parent, key)
     assert child.perform("allowed", {}, reply(1), int, model=granted == "model") == 1
     with pytest.raises(PermissionError, match="Missing capability"):

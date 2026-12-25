@@ -7,6 +7,7 @@ import json
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import asdict, replace
 from typing import Generic, cast
 
 from aware.agents import WaitingChildrenError
@@ -24,9 +25,18 @@ from aware.execution import (
     OperationPendingError,
     OperationResult,
     Session,
+    digest,
 )
+from aware.objectives import Acceptance, ObjectiveSpec, Rules, assess, unassessed
 from aware.policies import ActionPolicy
-from aware.storage import JournalRunStore, JsonCodec, RunRecord, RunStore, WorkflowCodec
+from aware.storage import (
+    JournalRunStore,
+    JsonCodec,
+    RunEvent,
+    RunRecord,
+    RunStore,
+    WorkflowCodec,
+)
 
 _UNSET = object()
 
@@ -55,10 +65,15 @@ class WorkflowRunner(Generic[State]):
             policy for the current state. ActionPolicy gives the default.
         codec: Converts the state to text and back. JSON by default.
         max_steps: Number of steps after which a run stops as "limit_reached".
+        session: Durable run to use in place of `store`. Its journal provides the rules, and
+            its manifest declares the same objective.
+        model_tools: Names of the tools that make one model call. They require a session.
+        model_driver: Whether each choice of the driver is a model call.
+        rules: The evaluators, constraints and preferences that the objectives name.
 
     Raises:
         ValueError: If the arguments are inconsistent, for example when the workflow uses
-            an unknown tool.
+            an unknown tool, or an objective an unknown rule.
     """
 
     def __init__(
@@ -74,6 +89,7 @@ class WorkflowRunner(Generic[State]):
         session: Session | None = None,
         model_tools: tuple[str, ...] = (),
         model_driver: bool = False,
+        rules: Rules | None = None,
     ):
         if (definition is None) == (driver is None):
             raise ValueError("provide either a workflow definition or an agent driver")
@@ -105,9 +121,30 @@ class WorkflowRunner(Generic[State]):
         self.identity = (
             definition.identity if definition else cast(AgentDriver[State], driver).identity
         )
+        self.objective = (
+            definition.objective if definition else cast(AgentDriver[State], driver).objective
+        )
+        if session is not None:
+            if rules is not None:
+                raise ValueError("The journal of the session provides the rules")
+            if not session.objective.extends(self.objective):
+                raise ValueError("Objective differs from manifest")
+            self.objective = session.objective
+            rules = session.journal.rules
+            if definition:
+                definition = replace(definition, objective=self.objective)
         compiled = compile_workflow(definition, self.tools) if definition else None
         self.steps = {step.name: step for step in compiled.steps} if compiled else {}
         self.start_step = compiled.start if compiled else None
+        self.objectives = compiled.objectives if compiled else {}
+        self.nested = compiled.nested if compiled else {}
+        if session is not None and self.nested:
+            # The manifest fixes the objective of the workflow, but not those that it contains.
+            declared = {name: asdict(objective) for name, objective in self.nested.items()}
+            self.identity += ":" + digest(declared)
+        self.rules = rules or {}
+        for objective in (self.objective, *self.nested.values()):
+            objective.require(self.rules)
         self.policies = {
             name: rule if callable(rule) else ActionPolicy(rule)
             for name, rule in (policies or {}).items()
@@ -349,12 +386,13 @@ class WorkflowRunner(Generic[State]):
             return tool.run(self.codec.decode(row["state"]), key)
 
         if tool.durable is not None:
-            previous = self.session.retry_pending
-            self.session.retry_pending = previous or retry
+            previous = self.session.retry_pending, self.session.objective
+            self.session.retry_pending = self.session.retry_pending or retry
+            self.session.objective = self.objectives.get(row["next_step"] or "", self.objective)
             try:
                 return tool.durable(self.codec.decode(row["state"]), key, self.session)
             finally:
-                self.session.retry_pending = previous
+                self.session.retry_pending, self.session.objective = previous
 
         def commit(db: sqlite3.Connection, encoded: str) -> None:
             if isinstance(self.store, JournalRunStore):
@@ -431,12 +469,43 @@ class WorkflowRunner(Generic[State]):
             row["status"] = "completed"
 
     def _result(self, row: RunRecord) -> RunResult[State]:
+        state = self.codec.decode(row["state"])
+        observations = self.session.observations() if self.session else ()
+        trace = self.store.events(row["run_id"])
+        completed = row["status"] == "completed"
+        visited = self._visited(trace) if completed else set()
+
+        def judge(objective: ObjectiveSpec, ran: bool) -> Acceptance:
+            if not ran:
+                return unassessed(objective)
+            return assess(objective, state, observations, self.rules)
+
         return RunResult(
             row["run_id"],
             row["status"],
-            self.codec.decode(row["state"]),
+            state,
             row["step_count"],
             row["pending_tool"],
             row["error"],
-            self.store.events(row["run_id"]),
+            trace,
+            judge(self.objective, completed),
+            {
+                name: judge(objective, any(step.startswith(name + "/") for step in visited))
+                for name, objective in self.nested.items()
+            },
         )
+
+    def _visited(self, trace: tuple[RunEvent, ...]) -> set[str]:
+        """Follow the saved events from the first step, to tell which steps ran."""
+        visited = set()
+        current = self.start_step
+        for event in trace:
+            branch = event["outcome"].startswith("branch:")
+            if current and (branch or event["outcome"] in {"completed", "resolved_completed"}):
+                visited.add(current)
+                current = (
+                    json.loads(event["outcome"].removeprefix("branch:"))
+                    if branch
+                    else cast(Step, self.steps[current]).next_step
+                )
+        return visited

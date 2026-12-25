@@ -8,18 +8,24 @@ from aware import (
     WorkflowRunner,
     WorkflowTool,
 )
+from tests.objectives import OBJECTIVE, RULES
 
 
 def _definition():
     return WorkflowDefinition(
-        "twice", (Step("first", "increment", "second"), Step("second", "increment")), "first"
+        "twice",
+        (Step("first", "increment", "second"), Step("second", "increment")),
+        "first",
+        OBJECTIVE,
     )
 
 
 def test_fixed_workflow_persists_transitions_and_trace(tmp_path):
     store = SQLiteRunStore(tmp_path / "runs.sqlite3")
     tool = WorkflowTool("increment", lambda state, key: state + 1)
-    result = WorkflowRunner({"increment": tool}, store, definition=_definition()).start(0)
+    result = WorkflowRunner(
+        {"increment": tool}, store, definition=_definition(), rules=RULES
+    ).start(0)
     assert (result.status, result.state, result.step_count) == ("completed", 2, 2)
     assert [event["outcome"] for event in result.trace] == ["completed", "completed"]
 
@@ -27,6 +33,7 @@ def test_fixed_workflow_persists_transitions_and_trace(tmp_path):
 def test_agent_selects_tools_and_step_limit_stops_a_loop(tmp_path):
     class Driver:
         identity = "counter"
+        objective = OBJECTIVE
 
         def choose(self, state, tools):
             assert tools == ("increment",)
@@ -34,10 +41,12 @@ def test_agent_selects_tools_and_step_limit_stops_a_loop(tmp_path):
 
     store = SQLiteRunStore(tmp_path / "runs.sqlite3")
     tool = WorkflowTool("increment", lambda state, key: state + 1)
-    runner = WorkflowRunner({"increment": tool}, store, driver=Driver(), max_steps=2)
+    runner = WorkflowRunner({"increment": tool}, store, driver=Driver(), max_steps=2, rules=RULES)
     result = runner.start(0)
     assert (result.status, result.state, result.step_count) == ("limit_reached", 2, 2)
-    completed = WorkflowRunner({"increment": tool}, store, driver=Driver(), max_steps=3).start(0)
+    completed = WorkflowRunner(
+        {"increment": tool}, store, driver=Driver(), max_steps=3, rules=RULES
+    ).start(0)
     assert (completed.status, completed.state, completed.step_count) == ("completed", 3, 3)
 
 
@@ -47,7 +56,8 @@ def test_forbidden_external_tool_is_never_called(tmp_path):
     runner = WorkflowRunner(
         {"send": tool},
         SQLiteRunStore(tmp_path / "runs.sqlite3"),
-        definition=WorkflowDefinition("send", (Step("send", "send"),), "send"),
+        definition=WorkflowDefinition("send", (Step("send", "send"),), "send", OBJECTIVE),
+        rules=RULES,
     )
     result = runner.start({"photo_reference": "local://photo"})
     assert result.status == "forbidden"
@@ -58,9 +68,13 @@ def test_approval_survives_restart_and_uses_one_idempotency_key(tmp_path):
     store = SQLiteRunStore(tmp_path / "runs.sqlite3")
     keys = []
     tool = WorkflowTool("send", lambda state, key: keys.append(key) or state, external_effect=True)
-    definition = WorkflowDefinition("send", (Step("send", "send"),), "send")
+    definition = WorkflowDefinition("send", (Step("send", "send"),), "send", OBJECTIVE)
     first = WorkflowRunner(
-        {"send": tool}, store, definition=definition, policies={"send": ActionPolicy.APPROVAL}
+        {"send": tool},
+        store,
+        definition=definition,
+        policies={"send": ActionPolicy.APPROVAL},
+        rules=RULES,
     ).start({"photo_reference": "local://photo"})
     assert first.status == "awaiting_approval"
     assert keys == []
@@ -69,6 +83,7 @@ def test_approval_survives_restart_and_uses_one_idempotency_key(tmp_path):
         SQLiteRunStore(tmp_path / "runs.sqlite3"),
         definition=definition,
         policies={"send": ActionPolicy.APPROVAL},
+        rules=RULES,
     )
     done = resumed.resume(first.run_id, approve=True)
     assert done.status == "completed"
@@ -87,9 +102,13 @@ def test_uncertain_external_effect_requires_explicit_resolution(tmp_path):
         return state + 1
 
     tool = WorkflowTool("send", send, external_effect=True)
-    definition = WorkflowDefinition("send", (Step("send", "send"),), "send")
+    definition = WorkflowDefinition("send", (Step("send", "send"),), "send", OBJECTIVE)
     runner = WorkflowRunner(
-        {"send": tool}, store, definition=definition, policies={"send": ActionPolicy.AUTOMATIC}
+        {"send": tool},
+        store,
+        definition=definition,
+        policies={"send": ActionPolicy.AUTOMATIC},
+        rules=RULES,
     )
     uncertain = runner.start(0)
     assert uncertain.status == "uncertain"
@@ -109,12 +128,13 @@ def test_uncertain_effect_can_be_resolved_without_repeating_tool(tmp_path):
         raise OSError("outcome unknown")
 
     tool = WorkflowTool("send", send, external_effect=True)
-    definition = WorkflowDefinition("send", (Step("send", "send"),), "send")
+    definition = WorkflowDefinition("send", (Step("send", "send"),), "send", OBJECTIVE)
     runner = WorkflowRunner(
         {"send": tool},
         SQLiteRunStore(tmp_path / "runs.sqlite3"),
         definition=definition,
         policies={"send": ActionPolicy.AUTOMATIC},
+        rules=RULES,
     )
     uncertain = runner.start({"submitted": False})
     assert uncertain.status == "uncertain"
@@ -129,9 +149,10 @@ def _payment_runner(tmp_path, tool, policy, **options):
     return WorkflowRunner(
         {"pay": tool},
         SQLiteRunStore(tmp_path / "runs.sqlite3"),
-        definition=WorkflowDefinition("pay", (Step("pay", "pay"),), "pay"),
+        definition=WorkflowDefinition("pay", (Step("pay", "pay"),), "pay", OBJECTIVE),
         policies={"pay": policy},
         **options,
+        rules=RULES,
     )
 
 
@@ -212,6 +233,7 @@ def test_failed_step_can_be_retried_without_repeating_the_completed_ones(tmp_pat
             {"increment": WorkflowTool("increment", increment)},
             SQLiteRunStore(tmp_path / "runs.sqlite3"),
             definition=_definition(),
+            rules=RULES,
         )
 
     failed = runner().start(0)
@@ -231,6 +253,7 @@ def test_failed_step_can_be_retried_without_repeating_the_completed_ones(tmp_pat
 def test_failed_driver_and_exhausted_budget_can_be_retried(tmp_path):
     class Driver:
         identity = "counter"
+        objective = OBJECTIVE
         available = False
 
         def choose(self, state, tools):
@@ -243,7 +266,9 @@ def test_failed_driver_and_exhausted_budget_can_be_retried(tmp_path):
 
     def runner(max_steps):
         store = SQLiteRunStore(tmp_path / "runs.sqlite3")
-        return WorkflowRunner({"increment": tool}, store, driver=driver, max_steps=max_steps)
+        return WorkflowRunner(
+            {"increment": tool}, store, driver=driver, max_steps=max_steps, rules=RULES
+        )
 
     failed = runner(2).start(0)
     assert (failed.status, failed.state) == ("failed", 0)
@@ -265,6 +290,7 @@ def test_failed_run_accepts_only_a_retry(tmp_path, answer):
         {"increment": WorkflowTool("increment", fail)},
         SQLiteRunStore(tmp_path / "runs.sqlite3"),
         definition=_definition(),
+        rules=RULES,
     )
     failed = runner.start(0)
     with pytest.raises(ValueError):
@@ -294,13 +320,14 @@ def test_durable_driver_and_approval(tmp_path):
     from aware.config import resolve
 
     cfg, origins = resolve({"max_steps": 120, "max_model_calls": 60}, {}, tmp_path / "none")
-    journal = Journal(tmp_path / "operations")
-    manifest = ExecutionManifest("loop", cfg, origins)
+    journal = Journal(tmp_path / "operations", RULES)
+    manifest = ExecutionManifest("loop", cfg, origins, OBJECTIVE)
     store = SQLiteRunStore(tmp_path / "states")
     calls = []
 
     class Driver:
         identity = "loop"
+        objective = OBJECTIVE
 
         def choose(self, state, tools):
             calls.append(state)
@@ -332,7 +359,9 @@ def test_durable_runner_retry(tmp_path):
     from aware.config import resolve
 
     cfg, origins = resolve({"approval_policy": "automatic"}, {}, tmp_path / "none")
-    session = Journal(tmp_path / "ops").open("test", ExecutionManifest("v1", cfg, origins))
+    session = Journal(tmp_path / "ops", RULES).open(
+        "test", ExecutionManifest("v1", cfg, origins, OBJECTIVE)
+    )
     calls = []
 
     def invoke(state, key):

@@ -1,6 +1,7 @@
 """Compile trusted matching bindings into checkpointed workflow tools."""
 
 from collections.abc import Mapping
+from dataclasses import asdict
 from typing import Any
 
 from aware.contracts import Step, WorkflowDefinition, WorkflowTool
@@ -16,6 +17,8 @@ def compile_matching_workflow(
 ) -> tuple[WorkflowDefinition[Any], dict[str, WorkflowTool[Any]], MatchingCodec]:
     """Bind a catalogue and checkpoint each transition within a batch.
 
+    The workflow has the objective of its manifest.
+
     Input contains queries and optional excluded_by_id. Use model_stages to
     identify opaque components making one billable call per invocation.
     """
@@ -28,7 +31,7 @@ def compile_matching_workflow(
         return {**state, "results": results}
 
     models = tuple(bindings.get("model_stages", ()))
-    identity = digest([vars(manifest), bindings["catalogue_revision"], models, "matching-v2"])
+    identity = digest([asdict(manifest), bindings["catalogue_revision"], models, "matching-v2"])
 
     def durable(state: Any, key: str, session: Session) -> Any:
         codec = MatchingCodec()
@@ -37,7 +40,7 @@ def compile_matching_workflow(
             return checkpoint("result", match, state, key)
 
     definition: WorkflowDefinition[Any] = WorkflowDefinition(
-        identity, (Step("match", "match"),), "match"
+        identity, (Step("match", "match"),), "match", manifest.objective
     )
     return (
         definition,

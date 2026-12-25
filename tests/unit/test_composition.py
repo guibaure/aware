@@ -13,6 +13,7 @@ from aware import (
     WorkflowRunner,
     WorkflowTool,
 )
+from tests.objectives import OBJECTIVE, RULES
 
 
 def _runner(tmp_path, definition, *, tools=None, **kwargs):
@@ -21,6 +22,7 @@ def _runner(tmp_path, definition, *, tools=None, **kwargs):
         SQLiteRunStore(tmp_path / "runs.sqlite3"),
         definition=definition,
         **kwargs,
+        rules=RULES,
     )
 
 
@@ -34,6 +36,7 @@ def test_branch_selects_only_its_declared_path(tmp_path, initial, expected, targ
             Step("twice", "increment", "once"),
         ),
         "choose",
+        OBJECTIVE,
     )
     result = _runner(tmp_path, definition).start(initial)
     assert (result.status, result.state) == ("completed", expected)
@@ -41,7 +44,7 @@ def test_branch_selects_only_its_declared_path(tmp_path, initial, expected, targ
 
 
 def test_terminating_loop_shares_budget_with_tools_and_subworkflow(tmp_path):
-    body = WorkflowDefinition("body", (Step("increment", "increment"),), "increment")
+    body = WorkflowDefinition("body", (Step("increment", "increment"),), "increment", OBJECTIVE)
     definition = WorkflowDefinition(
         "loop",
         (
@@ -49,6 +52,7 @@ def test_terminating_loop_shares_budget_with_tools_and_subworkflow(tmp_path):
             Subworkflow("body", body, "again"),
         ),
         "again",
+        OBJECTIVE,
     )
     limited = _runner(tmp_path, definition, max_steps=4).start(0)
     assert (limited.status, limited.state, limited.step_count) == ("limit_reached", 2, 4)
@@ -64,6 +68,7 @@ def test_branch_only_cycle_is_bounded(tmp_path):
             Branch("second", lambda state: "first", ("first",)),
         ),
         "first",
+        OBJECTIVE,
     )
     result = _runner(tmp_path, definition, max_steps=3).start(7)
     assert (result.status, result.state, result.step_count) == ("limit_reached", 7, 3)
@@ -78,8 +83,9 @@ def test_nested_reuse_has_distinct_names_and_connects_branch_exits(tmp_path):
             Branch("exit", lambda state: None, ()),
         ),
         "increment",
+        OBJECTIVE,
     )
-    nested = WorkflowDefinition("nested", (Subworkflow("review", leaf),), "review")
+    nested = WorkflowDefinition("nested", (Subworkflow("review", leaf),), "review", OBJECTIVE)
     definition = WorkflowDefinition(
         "twice",
         (
@@ -88,6 +94,7 @@ def test_nested_reuse_has_distinct_names_and_connects_branch_exits(tmp_path):
             Step("last", "increment"),
         ),
         "first",
+        OBJECTIVE,
     )
     result = _runner(tmp_path, definition, max_steps=5).start(0)
     assert (result.status, result.state, result.step_count) == ("completed", 3, 5)
@@ -109,6 +116,7 @@ def test_undeclared_selection_fails_before_any_tool(tmp_path, choice):
             Step("tool", "record"),
         ),
         "choose",
+        OBJECTIVE,
     )
     result = _runner(
         tmp_path,
@@ -124,7 +132,9 @@ def test_selector_exception_fails_without_advancing(tmp_path):
     def choose(state):
         raise ValueError("selector failed")
 
-    definition = WorkflowDefinition("exception", (Branch("choose", choose, ()),), "choose")
+    definition = WorkflowDefinition(
+        "exception", (Branch("choose", choose, ()),), "choose", OBJECTIVE
+    )
     result = _runner(tmp_path, definition).start(0)
     assert (result.status, result.step_count) == ("failed", 1)
     assert "selector failed" in result.error
@@ -133,13 +143,20 @@ def test_selector_exception_fails_without_advancing(tmp_path):
 def test_invalid_graphs_are_rejected_before_start(tmp_path):
     with pytest.raises(ValueError, match="invalid transition"):
         WorkflowDefinition(
-            "missing", (Branch("choose", lambda state: "missing", ("missing",)),), "choose"
+            "missing",
+            (Branch("choose", lambda state: "missing", ("missing",)),),
+            "choose",
+            OBJECTIVE,
         )
     with pytest.raises(ValueError, match="unique steps"):
-        WorkflowDefinition("duplicate", (Step("one", "increment"), Step("one", "increment")), "one")
+        WorkflowDefinition(
+            "duplicate", (Step("one", "increment"), Step("one", "increment")), "one", OBJECTIVE
+        )
     with pytest.raises(ValueError, match="unknown declarative tool"):
-        _runner(tmp_path, WorkflowDefinition("unknown", (Step("one", "unknown"),), "one"))
-    child = WorkflowDefinition("child", (Step("step", "increment"),), "step")
+        _runner(
+            tmp_path, WorkflowDefinition("unknown", (Step("one", "unknown"),), "one", OBJECTIVE)
+        )
+    child = WorkflowDefinition("child", (Step("step", "increment"),), "step", OBJECTIVE)
     with pytest.raises(ValueError, match="collision"):
         _runner(
             tmp_path,
@@ -150,9 +167,10 @@ def test_invalid_graphs_are_rejected_before_start(tmp_path):
                     Step("child/step", "increment"),
                 ),
                 "child",
+                OBJECTIVE,
             ),
         )
-    recursive = WorkflowDefinition("recursive", (Step("one", "increment"),), "one")
+    recursive = WorkflowDefinition("recursive", (Step("one", "increment"),), "one", OBJECTIVE)
     object.__setattr__(recursive, "steps", (Subworkflow("one", recursive),))
     with pytest.raises(ValueError, match="recursive subworkflow"):
         _runner(tmp_path, recursive)
@@ -161,7 +179,7 @@ def test_invalid_graphs_are_rejected_before_start(tmp_path):
 
 
 def _effect_definition():
-    child = WorkflowDefinition("child", (Step("send", "send"),), "send")
+    child = WorkflowDefinition("child", (Step("send", "send"),), "send", OBJECTIVE)
     return WorkflowDefinition(
         "effect",
         (
@@ -170,6 +188,7 @@ def _effect_definition():
             Step("finish", "increment"),
         ),
         "choose",
+        OBJECTIVE,
     )
 
 
@@ -263,12 +282,13 @@ def test_restart_after_branch_checkpoint_keeps_the_chosen_path(tmp_path):
             Step("increment", "increment"),
         ),
         "choose",
+        OBJECTIVE,
     )
     tools = {"increment": WorkflowTool("increment", lambda state, key: state + 1)}
-    first = WorkflowRunner(tools, InterruptedStore(path), definition=definition)
+    first = WorkflowRunner(tools, InterruptedStore(path), definition=definition, rules=RULES)
     with pytest.raises(KeyboardInterrupt):
         first.start(0, run_id="persisted")
-    restarted = WorkflowRunner(tools, SQLiteRunStore(path), definition=definition)
+    restarted = WorkflowRunner(tools, SQLiteRunStore(path), definition=definition, rules=RULES)
     result = restarted.resume("persisted")
     assert (result.status, result.state, result.step_count) == ("completed", 1, 2)
     assert selections == [0]

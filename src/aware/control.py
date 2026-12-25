@@ -6,7 +6,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -22,6 +22,7 @@ from aware.execution import (
     digest,
     encode,
 )
+from aware.objectives import ObjectiveSpec
 
 Payload = dict[str, Any]
 
@@ -34,7 +35,18 @@ class Components(Executor, Protocol):
         ...
 
 
-Workflow = Callable[[Session, Any, Components], Any]
+@dataclass(frozen=True)
+class Workflow:
+    """Application code that clients can start by name.
+
+    Attributes:
+        objective: What it must achieve. The journal of the coordinator provides the rules.
+        run: Receives the session, the input of the client and the components. It returns the
+            output.
+    """
+
+    objective: ObjectiveSpec
+    run: Callable[[Session, Any, Components], Any]
 
 
 def field(body: Payload, key: str) -> str:
@@ -71,13 +83,16 @@ class Control:
     def __init__(self, journal: Journal, workflows: Mapping[str, Workflow], timeout: int):
         self.journal = journal
         self.workflows = dict(workflows)
+        for workflow in self.workflows.values():
+            workflow.objective.require(journal.rules)
         self.timeout = timeout
         self.artifacts = Artifacts(journal.path.parent / "artifacts")
 
     def status(self, db: sqlite3.Connection, key: str) -> Payload:
         """Report heartbeat expiry as suspicion only, and why a paused run stopped."""
         row = db.execute(
-            "select status,revision,state from controls join runs on id=run where run=?", (key,)
+            "select status,revision,state,acceptance from controls join runs on id=run where run=?",
+            (key,),
         ).fetchone()
         if not row:
             raise KeyError(key)
@@ -100,6 +115,7 @@ class Control:
             "reason": reason[0].removeprefix("paused:") if row[0] == "paused" else None,
             "revision": row[1],
             "output": json.loads(row[2]) if row[0] == "completed" else None,
+            "acceptance": json.loads(row[3]) if row[3] else None,
             "pending": [
                 {
                     "run": r,
@@ -128,8 +144,21 @@ class Control:
                     raise ValueError("Unknown workflow or settings")
                 if db.execute("select 1 from runs where id=?", (key,)).fetchone():
                     raise RuntimeError("Already started")
-                cfg, origins = resolve(options, {}, None)
-                session = self.journal.open(key, ExecutionManifest(name, cfg, origins))
+                manifest = ExecutionManifest(
+                    name, *resolve(options, {}, None), self.workflows[name].objective
+                )
+                if "replaces" in body:
+                    replaced = field(body, "replaces")
+                    session = self.journal.fork(
+                        replaced, key, manifest, reason=field(body, "reason")
+                    )
+                    db.execute(
+                        "update controls set status='cancelled' "
+                        "where run=? and status<>'completed'",
+                        (replaced,),
+                    )
+                else:
+                    session = self.journal.open(key, manifest)
                 db.execute(
                     "insert into controls values(?,?,'running')", (key, encode(body["input"]))
                 )
@@ -202,7 +231,9 @@ class Control:
             ).fetchone()
         try:
             flow = self.workflows[json.loads(manifest)["definition"]]
-            result = flow(session, json.loads(inputs), execute)
+            if flow.objective != session.objective:
+                raise ValueError("The objective of the workflow has changed")
+            result = flow.run(session, json.loads(inputs), execute)
             with self.journal.transaction() as db:
                 session.complete(result)
                 db.execute("update controls set status='completed' where run=?", (session.key,))

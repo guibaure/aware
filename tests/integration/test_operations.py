@@ -12,12 +12,13 @@ from aware.execution import ExecutionManifest, Journal, OperationResult, Session
 from aware.matching import Candidate, CandidateBatch
 from aware.matching.filtering import Decision, FilterResult
 from aware.prompts import PromptDefinition, render_prompt
+from tests.objectives import OBJECTIVE, RULES
 
 
 def test_resume(tmp_path):
     settings, origins = resolve({}, {}, tmp_path / "none")
-    manifest = ExecutionManifest("v1", settings, origins)
-    db = Journal(tmp_path / "db")
+    manifest = ExecutionManifest("v1", settings, origins, OBJECTIVE)
+    db = Journal(tmp_path / "db", RULES)
     old = db.open("run", manifest)
     current = db.open("run", manifest)
     calls = []
@@ -49,7 +50,7 @@ def test_storage(tmp_path):
         db.execute("create table old(x)")
     before = path.read_bytes()
     with pytest.raises(ValueError):
-        Journal(path)
+        Journal(path, RULES)
     assert path.read_bytes() == before
     store = Artifacts(tmp_path)
     ref = store.put("a", b"data")
@@ -118,10 +119,10 @@ def test_ordered_join_and_budget(tmp_path):
     from aware.agents import BudgetGrant, DelegationSpec, child_session, delegate, finish, join
 
     cfg, origins = resolve({"max_model_calls": 2}, {}, tmp_path / "none")
-    journal = Journal(tmp_path / "db")
-    manifest = ExecutionManifest("group", cfg, origins)
+    journal = Journal(tmp_path / "db", RULES)
+    manifest = ExecutionManifest("group", cfg, origins, OBJECTIVE)
     parent = journal.open("p", manifest)
-    specs = tuple(DelegationSpec("v1", i, ("model",), BudgetGrant(1)) for i in range(2))
+    specs = tuple(DelegationSpec("v1", i, ("model",), BudgetGrant(1), OBJECTIVE) for i in range(2))
     ids = delegate(parent, "group", specs)
     parent = journal.open("p", manifest)
     assert delegate(parent, "group", specs) == ids
@@ -145,7 +146,7 @@ def test_matching_checkpoint():
     definition, tools, codec = compile_matching_workflow(
         flow,
         {"catalogue": records, "catalogue_revision": "1"},
-        ExecutionManifest("example", {}, {}),
+        ExecutionManifest("example", {}, {}, OBJECTIVE),
     )
     state = tools[definition.start].run({"queries": ["apple", "absent"]}, "id")
     restored = codec.decode(codec.encode(state))
@@ -157,8 +158,10 @@ def test_nested_calls(tmp_path):
     from aware.agents import BudgetGrant, DelegationSpec, child_session, delegate, finish
 
     cfg, origins = resolve({"max_model_calls": 1}, {}, tmp_path / "none")
-    root = Journal(tmp_path / "db").open("p", ExecutionManifest("v1", cfg, origins))
-    specs = (DelegationSpec("v1", {}, ("model",), BudgetGrant(1)),)
+    root = Journal(tmp_path / "db", RULES).open(
+        "p", ExecutionManifest("v1", cfg, origins, OBJECTIVE)
+    )
+    specs = (DelegationSpec("v1", {}, ("model",), BudgetGrant(1), OBJECTIVE),)
     child = child_session(root, delegate(root, "a", specs)[0])
     leaf = child_session(child, delegate(child, "b", specs)[0])
     with pytest.raises(RuntimeError, match="Pending children"):
@@ -176,7 +179,9 @@ def test_generated_prompt(tmp_path):
     from aware.prompts import ModelInvocationIdentity, RenderedPrompt, generate_prompt
 
     cfg, origins = resolve({}, {}, tmp_path / "none")
-    session = Journal(tmp_path / "db").open("p", ExecutionManifest("v1", cfg, origins))
+    session = Journal(tmp_path / "db", RULES).open(
+        "p", ExecutionManifest("v1", cfg, origins, OBJECTIVE)
+    )
     request = ModelInvocationIdentity(RenderedPrompt("[]", "null"), "demo", "m", "1", "{}")
     calls = []
 
@@ -241,9 +246,14 @@ def test_reconcile_and_cancel(tmp_path):
     from aware.agents import BudgetGrant, DelegationSpec, child_session, delegate
 
     cfg, origins = resolve({}, {}, tmp_path / "none")
-    session = Journal(tmp_path / "db").open("p", ExecutionManifest("v1", cfg, origins))
+    session = Journal(tmp_path / "db", RULES).open(
+        "p", ExecutionManifest("v1", cfg, origins, OBJECTIVE)
+    )
     child = child_session(
-        session, delegate(session, "a", (DelegationSpec("t", {}, ("model",), BudgetGrant(1)),))[0]
+        session,
+        delegate(session, "a", (DelegationSpec("t", {}, ("model",), BudgetGrant(1), OBJECTIVE),))[
+            0
+        ],
     )
     attempts = []
 
@@ -342,8 +352,8 @@ def test_review_survives_missing_exports(tmp_path):
             return {}
 
     cfg, origins = resolve({}, {}, tmp_path / "none")
-    session = Journal(tmp_path / "operations.sqlite3").open(
-        "a", ExecutionManifest("v1", cfg, origins)
+    session = Journal(tmp_path / "operations.sqlite3", RULES).open(
+        "a", ExecutionManifest("v1", cfg, origins, OBJECTIVE)
     )
     run = {
         "run_id": "a",
@@ -371,12 +381,13 @@ def test_crash_boundaries(tmp_path, cut):
     script = r"""
 import sys,os
 from pathlib import Path
+from tests.objectives import OBJECTIVE, RULES
 from aware import ExecutionManifest,Journal,OperationResult
 from aware.config import resolve
 root=Path(sys.argv[1])
 cut=sys.argv[2]
 cfg,origins=resolve({}, {},root/"none")
-session=Journal(root/"db").open("a",ExecutionManifest("v1",cfg,origins))
+session=Journal(root/"db", RULES).open("a",ExecutionManifest("v1",cfg,origins, OBJECTIVE))
 def invoke(op):
     with (root/"calls").open("a") as out:
         out.write(op.attempt+"\n")
@@ -397,7 +408,9 @@ os._exit(17)
         == 17
     )
     cfg, origins = resolve({}, {}, tmp_path / "none")
-    session = Journal(tmp_path / "db").open("a", ExecutionManifest("v1", cfg, origins))
+    session = Journal(tmp_path / "db", RULES).open(
+        "a", ExecutionManifest("v1", cfg, origins, OBJECTIVE)
+    )
 
     def unexpected(op):
         pytest.fail("A physical attempt was repeated")
@@ -416,10 +429,12 @@ def test_schedule_partial_group(tmp_path):
     from aware.agents import BudgetGrant, DelegationSpec, schedule
 
     settings, origins = resolve({"parallelism": "2"}, {}, tmp_path / "none")
-    manifest = ExecutionManifest("parallel", settings, origins)
-    db = Journal(tmp_path / "db")
+    manifest = ExecutionManifest("parallel", settings, origins, OBJECTIVE)
+    db = Journal(tmp_path / "db", RULES)
     parent = db.open("parent", manifest)
-    specs = tuple(DelegationSpec("task", i, ("local",), BudgetGrant(0)) for i in range(2))
+    specs = tuple(
+        DelegationSpec("task", i, ("local",), BudgetGrant(0), OBJECTIVE) for i in range(2)
+    )
     barrier = Barrier(2, timeout=5)
 
     def interrupted(child):
@@ -445,8 +460,8 @@ def test_schedule_partial_group(tmp_path):
 
 @pytest.mark.parametrize("adopted", [False, True], ids=["received", "already-published"])
 def test_a_reply_that_arrives_just_before_a_retry_is_used(tmp_path, monkeypatch, adopted):
-    journal = Journal(tmp_path / "ops")
-    session = journal.open("p", ExecutionManifest("v1", *resolve({}, {}, None)))
+    journal = Journal(tmp_path / "ops", RULES)
+    session = journal.open("p", ExecutionManifest("v1", *resolve({}, {}, None), OBJECTIVE))
 
     def lose(op):
         raise TimeoutError
@@ -472,8 +487,8 @@ def test_a_reply_that_arrives_just_before_a_retry_is_used(tmp_path, monkeypatch,
 
 
 def test_a_replaced_attempt_publishes_nothing(tmp_path):
-    journal = Journal(tmp_path / "ops")
-    session = journal.open("p", ExecutionManifest("v1", *resolve({}, {}, None)))
+    journal = Journal(tmp_path / "ops", RULES)
+    session = journal.open("p", ExecutionManifest("v1", *resolve({}, {}, None), OBJECTIVE))
     committed = []
 
     def refuse(raw):

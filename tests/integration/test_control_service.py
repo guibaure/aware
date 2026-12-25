@@ -13,8 +13,10 @@ import aware.service
 import aware.worker
 from aware import ExecutionManifest, Journal, OperationResult
 from aware.config import resolve
+from aware.control import Workflow
 from aware.execution import OperationContext
 from aware.service import coordinator
+from tests.objectives import OBJECTIVE, RULES
 
 WORKER = "w" * 32
 CLIENT = "c" * 32
@@ -33,8 +35,8 @@ def post(address, path, body, token=CLIENT, code=200):
 
 
 def test_receipts_restart_and_roles(tmp_path):
-    journal = Journal(tmp_path / "db")
-    spec = ExecutionManifest("demo", *resolve({}, {}, tmp_path / "none"))
+    journal = Journal(tmp_path / "db", RULES)
+    spec = ExecutionManifest("demo", *resolve({}, {}, tmp_path / "none"), OBJECTIVE)
     run = journal.open("job", spec)
     claim = {"request_id": "take", "worker": "one"}
     with (
@@ -61,7 +63,7 @@ def test_receipts_restart_and_roles(tmp_path):
 
 
 def test_idempotent_client_and_artifact(tmp_path):
-    journal = Journal(tmp_path / "db")
+    journal = Journal(tmp_path / "db", RULES)
     calls = []
     done = Event()
 
@@ -78,7 +80,13 @@ def test_idempotent_client_and_artifact(tmp_path):
 
     def serve():
         return coordinator(
-            None, 3, 1, WORKER, journal=journal, client_token=CLIENT, workflows={"double-v1": flow}
+            None,
+            3,
+            1,
+            WORKER,
+            journal=journal,
+            client_token=CLIENT,
+            workflows={"double-v1": Workflow(OBJECTIVE, flow)},
         )
 
     with serve() as transport:
@@ -117,7 +125,7 @@ def test_a_client_settles_a_pending_child_and_reads_why_a_run_paused(tmp_path):
         def child(run):
             return run.perform("ask", inputs, lambda op: PendingOperation(op.attempt), int)
 
-        specs = (DelegationSpec("ask-v1", inputs, ("local",), BudgetGrant(0)),)
+        specs = (DelegationSpec("ask-v1", inputs, ("local",), BudgetGrant(0), OBJECTIVE),)
         try:
             return schedule(session, "g", specs, child).children[0].output
         finally:
@@ -136,9 +144,9 @@ def test_a_client_settles_a_pending_child_and_reads_why_a_run_paused(tmp_path):
         3,
         1,
         WORKER,
-        journal=Journal(tmp_path / "db"),
+        journal=Journal(tmp_path / "db", RULES),
         client_token=CLIENT,
-        workflows={"ask-v1": flow},
+        workflows={"ask-v1": Workflow(OBJECTIVE, flow)},
     ) as transport:
         address = transport.address
         post(
@@ -169,8 +177,8 @@ def test_a_client_settles_a_pending_child_and_reads_why_a_run_paused(tmp_path):
 def test_the_command_raises_a_limit_of_a_saved_run(tmp_path, monkeypatch, capsys):
     from aware.control import main
 
-    journal = Journal(tmp_path / "operations.sqlite3")
-    manifest = ExecutionManifest("v1", *resolve({"max_model_calls": 0}, {}, None))
+    journal = Journal(tmp_path / "operations.sqlite3", RULES)
+    manifest = ExecutionManifest("v1", *resolve({"max_model_calls": 0}, {}, None), OBJECTIVE)
 
     def ask():
         return journal.open("p", manifest).perform(
@@ -199,8 +207,8 @@ def test_the_command_raises_a_limit_of_a_saved_run(tmp_path, monkeypatch, capsys
 
 
 def test_a_replaced_attempt_is_never_assigned(tmp_path):
-    journal = Journal(tmp_path / "db")
-    run = journal.open("job", ExecutionManifest("demo", *resolve({}, {}, None)))
+    journal = Journal(tmp_path / "db", RULES)
+    run = journal.open("job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE))
     with ThreadPoolExecutor(2) as pool:
         with coordinator(None, 30, 1, WORKER, journal=journal) as transport:
             first = pool.submit(run.perform, "ask", {}, transport, str)
@@ -216,8 +224,8 @@ def test_a_replaced_attempt_is_never_assigned(tmp_path):
 
 @pytest.mark.parametrize("action", ["cancel", "takeover"])
 def test_stale_owner_before_assignment(tmp_path, action):
-    journal = Journal(tmp_path / "db")
-    spec = ExecutionManifest("demo", *resolve({}, {}, tmp_path / "none"))
+    journal = Journal(tmp_path / "db", RULES)
+    spec = ExecutionManifest("demo", *resolve({}, {}, tmp_path / "none"), OBJECTIVE)
     run = journal.open("job", spec)
     op = OperationContext("job", "chat", "attempt", run.generation, {})
     with ThreadPoolExecutor(2) as pool:
@@ -245,7 +253,9 @@ def test_an_idle_worker_stays_available(tmp_path, monkeypatch):
     monkeypatch.setattr(aware.worker, "HTTPConnection", connect)
     monkeypatch.setattr(aware.worker, "RECONNECT", ())
     monkeypatch.setattr(aware.service, "POLL", 0.1)
-    run = Journal(tmp_path / "db").open("job", ExecutionManifest("demo", *resolve({}, {}, None)))
+    run = Journal(tmp_path / "db", RULES).open(
+        "job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
+    )
     components = {"double-v1": lambda x: x * 2}
     with (
         ThreadPoolExecutor(1) as pool,
@@ -264,7 +274,9 @@ def test_an_idle_worker_stays_available(tmp_path, monkeypatch):
 
 def test_an_idle_worker_survives_a_restart_of_the_coordinator(tmp_path, monkeypatch):
     monkeypatch.setattr(aware.worker, "RECONNECT", (0.2,) * 20)
-    run = Journal(tmp_path / "db").open("job", ExecutionManifest("demo", *resolve({}, {}, None)))
+    run = Journal(tmp_path / "db", RULES).open(
+        "job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
+    )
     with socket() as unused:
         unused.bind(("127.0.0.1", 0))
         address = unused.getsockname()
@@ -287,7 +299,9 @@ def test_a_worker_leaves_with_the_process_that_started_it(monkeypatch):
 
 
 def test_an_abandoned_poll_takes_no_work(tmp_path):
-    run = Journal(tmp_path / "db").open("job", ExecutionManifest("demo", *resolve({}, {}, None)))
+    run = Journal(tmp_path / "db", RULES).open(
+        "job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
+    )
     with (
         ThreadPoolExecutor(3) as pool,
         coordinator(None, 1, 1, WORKER, journal=run.journal) as transport,
@@ -315,7 +329,9 @@ def test_an_assignment_lost_on_the_way_reaches_the_worker(tmp_path, monkeypatch)
 
     monkeypatch.setattr(aware.worker, "HTTPConnection", Lossy)
     monkeypatch.setattr(aware.worker, "RECONNECT", (0.01,) * 5)
-    run = Journal(tmp_path / "db").open("job", ExecutionManifest("demo", *resolve({}, {}, None)))
+    run = Journal(tmp_path / "db", RULES).open(
+        "job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
+    )
     components = {"double-v1": lambda x: x * 2}
     with (
         ThreadPoolExecutor(2) as pool,
@@ -333,8 +349,8 @@ def test_an_assignment_lost_on_the_way_reaches_the_worker(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("event", ["cancel", "takeover", "timeout", "restart"])
 def test_a_lost_assignment_is_not_replayed_once_stale(tmp_path, event):
-    journal = Journal(tmp_path / "db")
-    spec = ExecutionManifest("demo", *resolve({}, {}, None))
+    journal = Journal(tmp_path / "db", RULES)
+    spec = ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
     run = journal.open("job", spec)
     lost = {"request_id": "take", "worker": "one"}
     timeout = 1 if event == "timeout" else 5
@@ -358,8 +374,8 @@ def test_a_lost_assignment_is_not_replayed_once_stale(tmp_path, event):
 
 
 def test_a_replaced_attempt_is_not_replayed(tmp_path):
-    journal = Journal(tmp_path / "db")
-    run = journal.open("job", ExecutionManifest("demo", *resolve({}, {}, None)))
+    journal = Journal(tmp_path / "db", RULES)
+    run = journal.open("job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE))
     lost, fresh = ({"request_id": name, "worker": "one"} for name in ("lost", "fresh"))
     with (
         ThreadPoolExecutor(2) as pool,
@@ -379,7 +395,7 @@ def test_a_replaced_attempt_is_not_replayed(tmp_path):
 
 
 def test_disconnected_start_runs_once(tmp_path):
-    journal = Journal(tmp_path / "db")
+    journal = Journal(tmp_path / "db", RULES)
     started = Event()
     release = Event()
     calls = []
@@ -392,7 +408,13 @@ def test_disconnected_start_runs_once(tmp_path):
 
     command = {"request_id": "one", "run": "demo", "definition": "double", "input": 5}
     with coordinator(
-        None, 5, 1, WORKER, journal=journal, client_token=CLIENT, workflows={"double": flow}
+        None,
+        5,
+        1,
+        WORKER,
+        journal=journal,
+        client_token=CLIENT,
+        workflows={"double": Workflow(OBJECTIVE, flow)},
     ) as transport:
         conn = HTTPConnection(*transport.address, timeout=5)
         try:

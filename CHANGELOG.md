@@ -63,9 +63,21 @@ All notable changes are recorded here. The format follows
 - Evaluation of saved outputs without running the workflow again, and separate repetitions.
 - Optional gVisor executor for untrusted tools.
 - Theorem agent example: durable single-agent and team runs, offline or with workers.
+- Objectives with mandatory criteria, checked before anything runs, and an acceptance verdict that
+  is separate from the status of a run.
+- Observations with their source and limits, and decisions saved with their context, their
+  reservation and the work that they start.
+- Linked runs, with `Journal.fork`, for a change of objective, prompt or policy. They share one
+  budget, and reuse earlier results only if the stated dependencies haven't changed.
+- Theorem agent example: a fixed policy that accepts, disputes or refuses each suggestion, rulings
+  on objections, and verdicts recomputed from the exports.
 
 ### Changed
 
+- `WorkflowDefinition`, `AgentDriver`, `ExecutionManifest` and `DelegationSpec` require an
+  objective, and `WorkflowRunner` or `Journal` the rules that it names. The workflows of a
+  coordinator are `aware.control.Workflow` values.
+- Cancelling a run returns the calls that its children never sent. It used to keep them reserved.
 - Python 3.11 is the oldest supported version. Python 3.10 reached its end of life in
   October 2026.
 - `str()` and `format()` of a public enum member return its value, such as `approval`.
