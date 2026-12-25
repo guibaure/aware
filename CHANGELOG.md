@@ -95,3 +95,5 @@ All notable changes are recorded here. The format follows
 
 - The SQLite stores and `SQLiteCatalogue` close every connection after use.
 - `ModelAPI` closes its connection when the model server returns an error.
+- On Python 3.11, children that ran in parallel could block each other for five seconds, then stop
+  with "database is locked".
