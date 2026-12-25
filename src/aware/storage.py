@@ -255,6 +255,9 @@ OUTPUT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS outputs(
   campaign TEXT,configuration TEXT,case_id TEXT,identity TEXT,data TEXT,
   PRIMARY KEY(campaign,configuration,case_id));
+CREATE TABLE IF NOT EXISTS execution_failures(
+  campaign TEXT,configuration TEXT,case_id TEXT,identity TEXT,
+  PRIMARY KEY(campaign,configuration,case_id));
 CREATE TABLE IF NOT EXISTS scores(
   campaign TEXT,configuration TEXT,case_id TEXT,evaluator TEXT,labels TEXT,data TEXT,
   PRIMARY KEY(campaign,configuration,case_id,evaluator,labels));
@@ -289,6 +292,29 @@ class OutputArchive:
         if row and row[0] != identity:
             raise ValueError("Execution input changed")
         return row[1] if row else None
+
+    def save_failure(self, key: tuple[str, str, str], identity: str) -> None:
+        """Record an execution failure without changing any saved output."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "insert or ignore into execution_failures values (?,?,?,?)", (*key, identity)
+            )
+            self._failed(db, key, identity)
+
+    def failed(self, key: tuple[str, str, str], identity: str) -> bool:
+        """Check whether execution failed for this input."""
+        with closing(sqlite3.connect(self.path)) as db:
+            return self._failed(db, key, identity)
+
+    def _failed(self, db: sqlite3.Connection, key: tuple[str, str, str], identity: str) -> bool:
+        row = db.execute(
+            "select identity from execution_failures "
+            "where campaign=? and configuration=? and case_id=?",
+            key,
+        ).fetchone()
+        if row and row[0] != identity:
+            raise ValueError("Execution input changed")
+        return row is not None
 
     def score(self, key: tuple[str, str, str], evaluator: str, labels: str, data: str) -> None:
         """Keep distinct evaluator and label revisions, rejecting conflicting results."""
