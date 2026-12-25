@@ -8,10 +8,14 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import local
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from uuid import uuid4
 
 from aware.config import validate_option
+
+# Settings that `Session.configure` can change. Children inherit all but the call budget.
+INHERITED = ("approval_policy", "uncertain_policy", "max_steps", "max_attempts")
+CHANGEABLE = (*INHERITED, "max_model_calls")
 
 
 def encode(value: object) -> str:
@@ -61,6 +65,10 @@ class PendingOperation:
 
 class OperationPendingError(RuntimeError):
     """The executor has deferred completion of this attempt."""
+
+
+class _OperationChangedError(RuntimeError):
+    """Another caller advanced the operation just before a new attempt."""
 
 
 class Executor(Protocol):
@@ -154,20 +162,27 @@ class Journal:
             return Session(self, key, row[0], revision + 1, json.loads(row[1])["settings"])
 
     def open(self, key: str, manifest: ExecutionManifest) -> "Session":
-        """Acquire a new generation for a run with an identical manifest."""
+        """Acquire a new generation for a run with an identical manifest.
+
+        After `Session.configure`, the original manifest still opens the run. The session then
+        uses the audited settings.
+        """
         if not key.strip() or not manifest.definition.strip():
             raise ValueError("A run and definition identity are required")
         frozen = encode(vars(manifest))
         with self.transaction() as db:
             db.execute("insert or ignore into runs values(?,?,0,0,0,NULL)", (key, frozen))
-            row = db.execute(
-                "update runs set generation=generation+1 where id=? and manifest=? "
-                "returning generation,revision",
-                (key, frozen),
+            (current,) = db.execute("select manifest from runs where id=?", (key,)).fetchone()
+            original = db.execute(
+                "select previous from policy_changes where run=? order by revision limit 1", (key,)
             ).fetchone()
-            if not row:
+            if frozen != current and (original is None or frozen != original[0]):
                 raise ValueError("Run manifest changed")
-            return Session(self, key, row[0], row[1], json.loads(frozen)["settings"])
+            row = db.execute(
+                "update runs set generation=generation+1 where id=? returning generation,revision",
+                (key,),
+            ).fetchone()
+            return Session(self, key, row[0], row[1], json.loads(current)["settings"])
 
 
 def record_receipt(db: sqlite3.Connection, attempt: str, reply: OperationResult) -> None:
@@ -223,34 +238,56 @@ class Session:
         self.revision += 1
 
     def configure(self, changes: dict[str, Any], *, reason: str) -> None:
-        """Audit a root policy change or a budget increase without changing prior events."""
+        """Audit a root policy change or a budget increase without changing prior events.
+
+        Unfinished descendants inherit the change, except for their call budget, which is the
+        grant that their parent reserved.
+        """
         if not reason.strip() or not changes:
             raise ValueError("Missing policy change or justification")
         with self.change("control", "configured") as db:
             if db.execute("select 1 from links where child=?", (self.key,)).fetchone():
                 raise PermissionError("Child grants are fixed")
-            old = db.execute("select manifest from runs where id=?", (self.key,)).fetchone()[0]
-            updated = json.loads(old)
+            values = {}
             for key, raw in changes.items():
-                if key not in {
-                    "approval_policy",
-                    "uncertain_policy",
-                    "max_steps",
-                    "max_attempts",
-                    "max_model_calls",
-                }:
+                if key not in CHANGEABLE:
                     raise ValueError("Unsupported change")
-                value = validate_option(key, raw)
-                if key.startswith("max_") and value < self.settings[key]:
+                values[key] = validate_option(key, raw)
+                if key.startswith("max_") and values[key] < self.settings[key]:
                     raise ValueError("Cannot reduce a budget")
-                updated["settings"][key] = value
-                updated["origins"][key] = "control"
-            db.execute(
-                "insert into policy_changes values (?,?,?,?,?)",
-                (self.key, self.revision + 1, reason, old, encode(updated)),
-            )
-            db.execute("update runs set manifest=? where id=?", (encode(updated), self.key))
-        self.settings = updated["settings"]
+            settings = self._apply(db, self.key, self.revision + 1, values, reason)
+            inherited = {key: value for key, value in values.items() if key in INHERITED}
+            children = db.execute(
+                """with recursive tree(id) as (
+                select child from links where parent=? and result is null
+                union select child from links join tree on links.parent=tree.id
+                where result is null)
+                select id,revision+1 from runs where id in (select id from tree)""",
+                (self.key,),
+            ).fetchall()
+            for child, revision in children if inherited else ():
+                self._apply(db, child, revision, inherited, reason)
+                db.execute("update runs set revision=? where id=?", (revision, child))
+                db.execute(
+                    "insert into events values(?,?,'control','configured')", (child, revision)
+                )
+        self.settings = settings
+
+    @staticmethod
+    def _apply(
+        db: sqlite3.Connection, key: str, revision: int, values: dict[str, Any], reason: str
+    ) -> dict[str, Any]:
+        """Replace the settings of one run and keep its previous manifest."""
+        (old,) = db.execute("select manifest from runs where id=?", (key,)).fetchone()
+        manifest = json.loads(old)
+        manifest["settings"].update(values)
+        manifest["origins"].update(dict.fromkeys(values, "control"))
+        updated = encode(manifest)
+        db.execute(
+            "insert into policy_changes values (?,?,?,?,?)", (key, revision, reason, old, updated)
+        )
+        db.execute("update runs set manifest=? where id=?", (updated, key))
+        return dict(manifest["settings"])
 
     def complete(self, output: Any, *, location: str | None = None) -> None:
         """Seal a root after its operations and child runs have finished."""
@@ -325,7 +362,10 @@ class Session:
         )
 
     def cancel(self) -> None:
-        """Fence the entire subtree while preserving attempts and outstanding charges."""
+        """Fence the entire subtree while preserving attempts and outstanding charges.
+
+        A parent that joins a cancelled child receives a "cancelled" result.
+        """
         with self.change("control", "cancelled") as db:
             rows = db.execute(
                 """
@@ -339,6 +379,16 @@ class Session:
                 (self.key,),
             ).fetchall()
             db.executemany("insert into events values(?,?,'control','cancelled')", rows)
+            db.executemany(
+                "update links set result=? where child=? and result is null",
+                [
+                    (
+                        encode({"run_id": key, "status": "cancelled", "output": None}),
+                        key,
+                    )
+                    for key in (self.key, *(row[0] for row in rows))
+                ],
+            )
 
     def reconcile(
         self, location: str, attempt: str, response: OperationResult, evidence: str
@@ -367,89 +417,164 @@ class Session:
         retry: bool = False,
         commit: Callable[[sqlite3.Connection, Any], None] | None = None,
     ) -> Any:
-        """Execute once or resume from a durable reply. Include occurrence in location."""
-        pair = (self.key, location)
+        """Execute once or resume from a durable reply. Include occurrence in location.
+
+        Args:
+            location: Stable name of this operation, including its occurrence in a loop.
+            inputs: JSON inputs. They must not change when the run resumes.
+            execute: Transport that runs the component.
+            validate: Interprets the raw reply. The reply is saved first.
+            model: Whether the call counts against the model budget.
+            retry: Authorises another bounded attempt when the outcome is unknown, or when the
+                saved reply fails validation. A provider may bill both calls.
+            commit: Extra writes to save in the same transaction as the output.
+
+        Raises:
+            OperationPendingError: If the executor deferred the reply and it hasn't arrived.
+            RuntimeError: If the outcome is unknown, a budget is used, or the session is stale.
+        """
         payload = encode([inputs, model])
+        retry = retry or self.retry_pending
         with self.journal.transaction() as db:
             row = db.execute(
-                "select input,attempt,raw,output from operations where run=? and location=?", pair
+                "select input,attempt,raw,output from operations where run=? and location=?",
+                (self.key, location),
             ).fetchone()
         if row and row[0] != payload:
             raise ValueError("Operation input changed")
-        if row and row[2] is None:
-            with self.journal.transaction() as db:
-                saved = db.execute("select raw from attempts where id=?", (row[1],)).fetchone()
-            if saved and saved[0] is not None:
-                self.accept_receipt(location, row[1])
-                row = (row[0], row[1], saved[0], None)
         if row and row[3] is not None:
             return json.loads(row[3])
-        if row and row[2] is not None:
-            attempt, raw = row[1], row[2]
-        else:
-            if (
-                row
-                and not (retry or self.retry_pending)
-                and self.settings["uncertain_policy"] != "retry"
-            ):
-                raise RuntimeError("Uncertain operation, no durable reply")
-            attempt = uuid4().hex
-            with self.change(location, "intent") as db:
-                if db.execute(
-                    "select 1 from links where child=? and result is not null", (self.key,)
-                ).fetchone():
-                    raise RuntimeError("Closed child")
-                if model and "model" not in self.settings.get("capabilities", ["model"]):
-                    raise PermissionError
-                n = db.execute(
-                    "select count(*) from attempts where run=? and location=?", pair
-                ).fetchone()[0]
-                if n >= self.settings["max_attempts"]:
-                    raise RuntimeError("Attempt limit")
-                if (
-                    not n
-                    and db.execute(
-                        "select count(*) from operations where run=?", (self.key,)
-                    ).fetchone()[0]
-                    >= self.settings["max_steps"]
-                ):
-                    raise RuntimeError("Step limit")
-                if (
-                    model
-                    and not db.execute(
-                        "update runs set calls=calls+1 where id=? and calls+"
-                        "(select coalesce(sum(grant_calls),0) from links where parent=runs.id)<?",
-                        (self.key, self.settings["max_model_calls"]),
-                    ).rowcount
-                ):
-                    raise RuntimeError("Model call limit")
-                db.execute(
-                    "insert or replace into operations values(?,?,?,?,NULL,NULL)",
-                    (*pair, payload, attempt),
-                )
-                db.execute("insert into attempts values(?,?,?,NULL,NULL)", (attempt, *pair))
-            response = execute(
-                OperationContext(*pair, attempt, self.generation, json.loads(payload)[0])
-            )
-            if isinstance(response, PendingOperation):
-                if response.attempt != attempt:
-                    raise ValueError("Mismatched pending attempt")
-                raise OperationPendingError(attempt)
-            self.journal.receipt(attempt, response)
-            raw = encode(response.raw)
-            with self.change(location, "reply") as db:
-                if not db.execute(
-                    "update operations set raw=? where attempt=? and raw is null", (raw, attempt)
-                ).rowcount:
-                    raise RuntimeError("Stale attempt")
+        raw = None
+        if row:
+            raw = row[2] if row[2] is not None else self._late_reply(location, row[1], retry)
+            if raw is not None:
+                try:
+                    output = self._interpret(location, raw, validate)
+                except Exception:
+                    # Only an explicit retry replaces a saved reply that fails validation.
+                    if not retry:
+                        raise
+                else:
+                    return self._publish(location, row[1], output, commit)
         try:
-            output = encode(validate(json.loads(raw)))
+            seen = (row[1], raw) if row else None
+            attempt, raw = self._attempt(location, payload, execute, model, seen)
+        except _OperationChangedError:
+            return self.perform(
+                location, inputs, execute, validate, model=model, retry=retry, commit=commit
+            )
+        return self._publish(location, attempt, self._interpret(location, raw, validate), commit)
+
+    def _late_reply(self, location: str, attempt: str, retry: bool) -> str | None:
+        """Adopt a receipt that arrived after its owner stopped. None allows a new attempt."""
+        with self.journal.transaction() as db:
+            (raw,) = db.execute("select raw from attempts where id=?", (attempt,)).fetchone()
+            deferred = db.execute(
+                "select 1 from events where run=? and kind=?", (self.key, "deferred:" + attempt)
+            ).fetchone()
+        if raw is not None:
+            self.accept_receipt(location, attempt)
+        elif deferred and not retry:
+            raise OperationPendingError(attempt)
+        elif not retry and self.settings["uncertain_policy"] != "retry":
+            raise RuntimeError("Uncertain operation, no durable reply")
+        return cast("str | None", raw)
+
+    def _attempt(
+        self,
+        location: str,
+        payload: str,
+        execute: Executor,
+        model: bool,
+        seen: tuple[str, str | None] | None,
+    ) -> tuple[str, str]:
+        """Record the intent, call the executor outside any transaction, then save its reply.
+
+        `seen` is the attempt to replace and its unusable reply, as the caller read them.
+        """
+        pair = (self.key, location)
+        attempt = uuid4().hex
+        with self.change(location, "intent") as db:
+            needed = "model" if model else "local"
+            if needed not in self.settings.get("capabilities", [needed]):
+                raise PermissionError(f"Missing capability: {needed}")
+            # A receipt or another caller may have settled the operation in the meantime.
+            current = db.execute(
+                "select o.attempt,coalesce(o.raw,a.raw),o.output from operations o "
+                "join attempts a on a.id=o.attempt where o.run=? and o.location=?",
+                pair,
+            ).fetchone()
+            if current != (seen and (*seen, None)):
+                raise _OperationChangedError
+            n = db.execute(
+                "select count(*) from attempts where run=? and location=?", pair
+            ).fetchone()[0]
+            if n >= self.settings["max_attempts"]:
+                raise RuntimeError("Attempt limit")
+            if (
+                not n
+                and db.execute(
+                    "select count(*) from operations where run=?", (self.key,)
+                ).fetchone()[0]
+                >= self.settings["max_steps"]
+            ):
+                raise RuntimeError("Step limit")
+            if (
+                model
+                and not db.execute(
+                    "update runs set calls=calls+1 where id=? and calls+"
+                    "(select coalesce(sum(grant_calls),0) from links where parent=runs.id)<?",
+                    (self.key, self.settings["max_model_calls"]),
+                ).rowcount
+            ):
+                raise RuntimeError("Model call limit")
+            db.execute(
+                "insert or replace into operations values(?,?,?,?,NULL,NULL)",
+                (*pair, payload, attempt),
+            )
+            db.execute("insert into attempts values(?,?,?,NULL,NULL)", (attempt, *pair))
+        response = execute(
+            OperationContext(*pair, attempt, self.generation, json.loads(payload)[0])
+        )
+        if isinstance(response, PendingOperation):
+            if response.attempt != attempt:
+                raise ValueError("Mismatched pending attempt")
+            with self.change(location, "deferred:" + attempt):
+                pass
+            raise OperationPendingError(attempt)
+        self.journal.receipt(attempt, response)
+        raw = encode(response.raw)
+        with self.change(location, "reply") as db:
+            if not db.execute(
+                "update operations set raw=? where attempt=? and raw is null", (raw, attempt)
+            ).rowcount:
+                raise RuntimeError("Stale attempt")
+        return attempt, raw
+
+    def _interpret(self, location: str, raw: str, validate: Callable[[Any], Any]) -> str:
+        """Validate a saved reply, or record why it is unusable."""
+        try:
+            return encode(validate(json.loads(raw)))
         except Exception as exc:
             with self.change(location, "validation_failed:" + type(exc).__name__):
                 pass
             raise
+
+    def _publish(
+        self,
+        location: str,
+        attempt: str,
+        output: str,
+        commit: Callable[[sqlite3.Connection, Any], None] | None,
+    ) -> Any:
+        """Save the validated output with its state transition."""
         with self.change(location, "completed") as db:
-            db.execute("update operations set output=? where attempt=?", (output, attempt))
+            if not db.execute(
+                "update operations set output=? "
+                "where run=? and location=? and attempt=? and output is null",
+                (output, self.key, location, attempt),
+            ).rowcount:
+                raise RuntimeError("Stale attempt")
             db.execute("update runs set state=? where id=?", (output, self.key))
             if commit is not None:
                 commit(db, json.loads(output))

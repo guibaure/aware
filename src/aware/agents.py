@@ -1,13 +1,22 @@
 """Persist isolated children, explicit grants and ordered joins."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any
 
 from aware.contracts import WorkflowTool
-from aware.execution import ExecutionManifest, Session, digest, encode
+from aware.execution import (
+    INHERITED,
+    ExecutionManifest,
+    OperationContext,
+    OperationResult,
+    PendingOperation,
+    Session,
+    digest,
+    encode,
+)
 
 
 @dataclass(frozen=True)
@@ -17,9 +26,21 @@ class BudgetGrant:
     calls: int
 
 
+Contracts = Mapping[str, Callable[[Any], Any]]
+
+
 @dataclass(frozen=True)
 class DelegationSpec:
-    """Versioned role and explicitly disclosed context."""
+    """Versioned role and explicitly disclosed context.
+
+    Attributes:
+        target: Versioned name of the child's role or definition.
+        inputs: The only context that the child receives.
+        capabilities: What its operations may use: "model", "local" or both.
+        budget: The calls reserved for it.
+        output_contract: Versioned name of the validator that its output must pass. "json-v1"
+            accepts any JSON value.
+    """
 
     target: str
     inputs: Any
@@ -30,7 +51,14 @@ class DelegationSpec:
 
 @dataclass(frozen=True)
 class ChildResult:
-    """A proposal and its provenance."""
+    """A proposal and its provenance.
+
+    Attributes:
+        run_id: The child run.
+        status: "completed", "failed" or "cancelled".
+        output: The proposal, or None.
+        diagnostic: Why the child failed.
+    """
 
     run_id: str
     status: str
@@ -47,7 +75,13 @@ class JoinResult:
 
 @dataclass(frozen=True)
 class ResolutionResult:
-    """Explicit assessment of proposals."""
+    """Explicit assessment of proposals.
+
+    Attributes:
+        retained: The accepted child runs.
+        disputed: The contested ones, each with its `run_id` and the evidence against it.
+        justification: Why the proposals were divided this way.
+    """
 
     retained: tuple[str, ...]
     disputed: tuple[Any, ...]
@@ -86,7 +120,9 @@ def delegate(parent: Session, group: str, specs: tuple[DelegationSpec, ...]) -> 
             (parent.key, group),
         ).fetchall()
         if rows:
-            if rows != list(zip(ids, manifests, strict=True)):
+            if [(key, _grant(old)) for key, old in rows] != [
+                (key, _grant(new)) for key, new in zip(ids, manifests, strict=True)
+            ]:
                 raise ValueError("Delegation changed")
             return ids
     with parent.change(group, "waiting_children") as db:
@@ -109,6 +145,13 @@ def delegate(parent: Session, group: str, specs: tuple[DelegationSpec, ...]) -> 
     return ids
 
 
+def _grant(manifest: str) -> str:
+    """Keep what a delegation fixes, without the policies that a parent can still change."""
+    doc = json.loads(manifest)
+    settings = {k: v for k, v in doc["settings"].items() if k not in INHERITED}
+    return encode([doc["definition"], settings])
+
+
 def child_session(parent: Session, key: str) -> Session:
     """Open only a direct child with its recorded context."""
     with parent.journal.transaction() as db:
@@ -121,9 +164,41 @@ def child_session(parent: Session, key: str) -> Session:
     return parent.journal.open(key, ExecutionManifest(**json.loads(row[0])))
 
 
-def finish(child: Session, output: Any) -> None:
-    """Return unused capacity once on confirmed completion."""
-    value = encode(asdict(ChildResult(child.key, "completed", output)))
+def finish(child: Session, output: Any, contracts: Contracts | None = None) -> None:
+    """Publish an output that respects its contract, and return the unused calls.
+
+    Args:
+        child: The run to close.
+        output: Its proposal.
+        contracts: Validators by contract name. Each returns the output to publish, or raises.
+
+    Raises:
+        ValueError: If the child's contract isn't registered, or its validator refuses the
+            output. The child then stays open.
+    """
+    validate = _validator(child.settings.get("output_contract", "json-v1"), contracts)
+    _close(child, ChildResult(child.key, "completed", validate(output)))
+
+
+def _validator(name: str, contracts: Contracts | None) -> Callable[[Any], Any]:
+    registered = {"json-v1": lambda value: value, **(contracts or {})}
+    if name not in registered:
+        raise ValueError(f"Unregistered output contract: {name}")
+    return registered[name]
+
+
+def fail(child: Session, diagnostic: str) -> None:
+    """Close a child that can't produce its output, so that its parent can continue.
+
+    The calls already made stay charged, including those whose outcome is unknown.
+    """
+    if not diagnostic.strip():
+        raise ValueError("Missing diagnostic")
+    _close(child, ChildResult(child.key, "failed", None, diagnostic))
+
+
+def _close(child: Session, result: ChildResult) -> None:
+    value = encode(asdict(result))
     with child.journal.transaction() as db:
         row = db.execute("select result from links where child=?", (child.key,)).fetchone()
         if not row:
@@ -131,9 +206,12 @@ def finish(child: Session, output: Any) -> None:
         if row[0] == value:
             return
     with child.change("finish", "child_result") as db:
-        if db.execute(
-            "select 1 from operations where run=? and output is null", (child.key,)
-        ).fetchone():
+        if (
+            result.status == "completed"
+            and db.execute(
+                "select 1 from operations where run=? and output is null", (child.key,)
+            ).fetchone()
+        ):
             raise RuntimeError("Pending operation")
         if db.execute(
             "select 1 from links where parent=? and result is null", (child.key,)
@@ -162,10 +240,68 @@ def join(parent: Session, group: str) -> JoinResult | None:
     return JoinResult(tuple(ChildResult(**json.loads(row[0])) for row in rows))
 
 
+def settle(
+    session: Session,
+    location: str,
+    joined: JoinResult,
+    resolver: Callable[[JoinResult], ResolutionResult | None],
+) -> ResolutionResult:
+    """Record once how the proposals of a group were resolved.
+
+    Args:
+        session: The parent run.
+        location: Stable name of this resolution.
+        joined: The group. For an arbiter, delegate its opinion first and read it in `resolver`.
+        resolver: Returns the resolution, or None to wait for the application. Supply its
+            decision to `Session.reconcile`, as the JSON form of a `ResolutionResult`.
+
+    Raises:
+        OperationPendingError: If the application hasn't decided yet.
+        ValueError: If a proposal is missing, repeated or unknown, or if nothing justifies the
+            resolution.
+    """
+    children = sorted(child.run_id for child in joined.children)
+    completed = {child.run_id for child in joined.children if child.status == "completed"}
+
+    def execute(op: OperationContext) -> OperationResult | PendingOperation:
+        result = resolver(joined)
+        return (
+            PendingOperation(op.attempt) if result is None else OperationResult(asdict(result), {})
+        )
+
+    def validate(raw: Any) -> Any:
+        named = [*raw["retained"], *(item["run_id"] for item in raw["disputed"])]
+        if sorted(named) != children or not raw["justification"].strip():
+            raise ValueError("Retain or dispute each proposal once, with a justification")
+        if not completed.issuperset(raw["retained"]):
+            raise ValueError("Cannot retain a child without a proposal")
+        return {key: raw[key] for key in ("retained", "disputed", "justification")}
+
+    saved = session.perform(location, asdict(joined), execute, validate)
+    return ResolutionResult(
+        tuple(saved["retained"]), tuple(saved["disputed"]), saved["justification"]
+    )
+
+
+class ChildFailedError(RuntimeError):
+    """Raise it in a scheduled child to publish a failure instead of interrupting the group."""
+
+
 def schedule(
-    parent: Session, group: str, specs: tuple[DelegationSpec, ...], run: Callable[[Session], Any]
+    parent: Session,
+    group: str,
+    specs: tuple[DelegationSpec, ...],
+    run: Callable[[Session], Any],
+    contracts: Contracts | None = None,
 ) -> JoinResult:
-    """Run outstanding children under the parent's concurrency limit."""
+    """Run outstanding children under the parent's concurrency limit.
+
+    A `ChildFailedError` closes its child as failed. Any other exception, including an output
+    that breaks its contract, interrupts the group, and the next call continues with the
+    unfinished children.
+    """
+    for spec in specs:
+        _validator(spec.output_contract, contracts)  # Before the children spend anything.
     keys = delegate(parent, group, specs)
 
     def dispatch(key: str) -> None:
@@ -198,7 +334,12 @@ def schedule(
                 json.loads(row[0])["settings"],
                 parent.retry_pending,
             )
-        finish(child, run(child))
+        try:
+            output = run(child)
+        except ChildFailedError as exc:
+            fail(child, str(exc) or "Unspecified failure")
+        else:
+            finish(child, output, contracts)
 
     limit = min(len(keys), parent.settings.get("parallelism", 1))
     if limit == 1:
@@ -212,9 +353,6 @@ def schedule(
     if result is None:
         raise RuntimeError("Missing child")
     return result
-
-
-_schedule = schedule
 
 
 class WaitingChildrenError(RuntimeError):

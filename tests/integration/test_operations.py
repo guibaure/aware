@@ -8,7 +8,7 @@ import pytest
 
 from aware.artifacts import Artifacts
 from aware.config import resolve
-from aware.execution import ExecutionManifest, Journal, OperationResult
+from aware.execution import ExecutionManifest, Journal, OperationResult, Session
 from aware.matching import Candidate, CandidateBatch
 from aware.matching.filtering import Decision, FilterResult
 from aware.prompts import PromptDefinition, render_prompt
@@ -413,7 +413,7 @@ os._exit(17)
 def test_schedule_partial_group(tmp_path):
     from threading import Barrier
 
-    from aware.agents import BudgetGrant, DelegationSpec, _schedule
+    from aware.agents import BudgetGrant, DelegationSpec, schedule
 
     settings, origins = resolve({"parallelism": "2"}, {}, tmp_path / "none")
     manifest = ExecutionManifest("parallel", settings, origins)
@@ -429,15 +429,70 @@ def test_schedule_partial_group(tmp_path):
         return "second"
 
     with pytest.raises(RuntimeError, match="interrupted"):
-        _schedule(parent, "tasks", specs, interrupted)
+        schedule(parent, "tasks", specs, interrupted)
     current = db.open("parent", manifest)
     with pytest.raises(RuntimeError, match="Stale owner"):
-        _schedule(parent, "tasks", specs, lambda _: pytest.fail())
+        schedule(parent, "tasks", specs, lambda _: pytest.fail())
 
     def recover(child):
         assert child.settings["context"] == 0
         return "first"
 
-    result = _schedule(current, "tasks", specs, recover)
+    result = schedule(current, "tasks", specs, recover)
     assert [item.output for item in result.children] == ["first", "second"]
-    assert _schedule(current, "tasks", specs, lambda _: pytest.fail()) == result
+    assert schedule(current, "tasks", specs, lambda _: pytest.fail()) == result
+
+
+@pytest.mark.parametrize("adopted", [False, True], ids=["received", "already-published"])
+def test_a_reply_that_arrives_just_before_a_retry_is_used(tmp_path, monkeypatch, adopted):
+    journal = Journal(tmp_path / "ops")
+    session = journal.open("p", ExecutionManifest("v1", *resolve({}, {}, None)))
+
+    def lose(op):
+        raise TimeoutError
+
+    def ask(**options):
+        return session.perform("ask", {}, lambda op: pytest.fail(), str, model=True, **options)
+
+    with pytest.raises(TimeoutError):
+        session.perform("ask", {}, lose, str, model=True)
+    attempt = Session._attempt
+
+    def deliver_first(self, *arguments):
+        with journal.transaction() as db:
+            (lost,) = db.execute("select id from attempts").fetchone()
+        journal.receipt(lost, OperationResult("late", {}))
+        if adopted:
+            assert ask() == "late"
+        return attempt(self, *arguments)
+
+    monkeypatch.setattr(Session, "_attempt", deliver_first)
+    assert ask(retry=True) == "late"
+    assert session.usage()["calls"] == 1
+
+
+def test_a_replaced_attempt_publishes_nothing(tmp_path):
+    journal = Journal(tmp_path / "ops")
+    session = journal.open("p", ExecutionManifest("v1", *resolve({}, {}, None)))
+    committed = []
+
+    def refuse(raw):
+        raise ValueError("Unusable")
+
+    def replaced_meanwhile(raw):
+        with pytest.raises(ValueError, match="Unusable"):
+            session.perform("ask", {}, lambda op: OperationResult("new", {}), refuse, retry=True)
+        return raw
+
+    with pytest.raises(RuntimeError, match="Stale attempt"):
+        session.perform(
+            "ask",
+            {},
+            lambda op: OperationResult("old", {}),
+            replaced_meanwhile,
+            commit=lambda db, output: committed.append(output),
+        )
+    assert committed == []
+    with journal.transaction() as db:
+        assert db.execute("select state from runs").fetchone() == (None,)
+    assert session.perform("ask", {}, lambda op: pytest.fail(), str) == "new"

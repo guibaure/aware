@@ -19,7 +19,12 @@ from aware.contracts import (
     WorkflowDefinition,
     WorkflowTool,
 )
-from aware.execution import OperationContext, OperationResult, Session
+from aware.execution import (
+    OperationContext,
+    OperationPendingError,
+    OperationResult,
+    Session,
+)
 from aware.policies import ActionPolicy
 from aware.storage import JournalRunStore, JsonCodec, RunRecord, RunStore, WorkflowCodec
 
@@ -175,7 +180,7 @@ class WorkflowRunner(Generic[State]):
         edited = edited_state is not _UNSET
         if edited and not (approve and row["status"] == "awaiting_approval"):
             raise ValueError("an edited state requires the approval of a waiting run")
-        if row["status"] == "waiting_children":
+        if row["status"] in {"waiting_children", "waiting_operation"}:
             _set(row, status="ready")
         if row["status"] == "awaiting_approval":
             if approve is None:
@@ -284,11 +289,12 @@ class WorkflowRunner(Generic[State]):
             try:
                 state = self._invoke(row, tool, key, retry)
                 retry = False
-            except WaitingChildrenError:
-                _set(row, status="waiting_children", pending_tool=tool_name)
-                self.store.save(row, event=(tool_name, "waiting_children"))
+            except (WaitingChildrenError, OperationPendingError) as exc:
+                waiting = isinstance(exc, WaitingChildrenError)
+                status = "waiting_children" if waiting else "waiting_operation"
+                _set(row, status=status, pending_tool=tool_name)
+                self.store.save(row, event=(tool_name, status))
                 return self._result(row)
-
             except Exception as exc:
                 _set(
                     row,

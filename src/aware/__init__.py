@@ -5,6 +5,7 @@ Local workflows with explicit action policy and reproducible evaluation.
 
 from aware.agents import (
     BudgetGrant,
+    ChildFailedError,
     ChildResult,
     Delegate,
     DelegationSpec,
@@ -13,9 +14,11 @@ from aware.agents import (
     ResolutionResult,
     child_session,
     delegate,
+    fail,
     finish,
     join,
     schedule,
+    settle,
 )
 from aware.artifacts import ArtifactRef, Artifacts
 from aware.contracts import (
@@ -65,6 +68,7 @@ __all__ = [
     "BudgetGrant",
     "CampaignRecord",
     "CaseReservation",
+    "ChildFailedError",
     "ChildResult",
     "Delegate",
     "DelegationSpec",
@@ -98,6 +102,7 @@ __all__ = [
     "WorkflowTool",
     "child_session",
     "delegate",
+    "fail",
     "finish",
     "index_records",
     "join",
@@ -105,4 +110,5 @@ __all__ = [
     "ranking_metrics",
     "render_prompt",
     "schedule",
+    "settle",
 ]
