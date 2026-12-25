@@ -1,5 +1,6 @@
 import base64
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from threading import Barrier
@@ -250,6 +251,40 @@ def test_meta_prompt_revalidate_and_specialise(tmp_path):
                 journal.open("root", spec), "generate", changed, invoke, {"name": "Ari"}
             )
     assert len(calls) == 1
+
+
+def test_a_generated_prompt_survives_a_crash_and_a_refusal(tmp_path):
+    from aware.prompts import ModelInvocationIdentity, RenderedPrompt, generate_prompt
+
+    journal = Journal(tmp_path / "ops", RULES)
+    identity = ModelInvocationIdentity(RenderedPrompt("[]", "null"), "provider", "demo", "r1", "{}")
+    definition = {
+        "revision": "1",
+        "messages": [{"role": "user", "parts": ["Hello"]}],
+        "schema": {"type": "unknown"},
+    }
+
+    def generate(invoke, check=None):
+        session = journal.open("root", manifest(tmp_path))
+        return generate_prompt(session, "generate", identity, invoke, {}, check)
+
+    with journal.transaction() as db:
+        db.execute("""create trigger crash before update of output on operations
+        when new.output is not null begin select raise(abort,'crash'); end""")
+    with pytest.raises(sqlite3.IntegrityError, match="crash"):
+        generate(lambda op: OperationResult(definition, {}))
+    with journal.transaction() as db:
+        db.execute("drop trigger crash")
+
+    def refuse(prompt):
+        raise ValueError(f"Not a JSON Schema: {prompt.schema}")
+
+    with pytest.raises(ValueError, match="Not a JSON Schema"):
+        generate(pytest.fail, refuse)
+    checked = []
+    prompt = generate(pytest.fail, checked.append)
+    assert checked == [prompt] == [generate(pytest.fail, refuse)]
+    assert journal.open("root", manifest(tmp_path)).usage()["calls"] == 1
 
 
 @pytest.mark.parametrize(
