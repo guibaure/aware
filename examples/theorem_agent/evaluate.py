@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import statistics
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -12,6 +14,7 @@ from aware.evaluation import (
     ranking_result,
     state_metrics,
 )
+from aware.execution import Journal
 from aware.matching import PipelineOutcome
 from aware.matching.catalogue import SQLiteCatalogue
 from aware.matching.model_api import model_workflow
@@ -168,7 +171,15 @@ def report(pilot: Pilot, folder: Path = RESULTS, theorems: Collection[str] | Non
         add(name, rankings)
     tried = set()
     for file in sorted((folder / "runs").glob("*.jsonl")):
-        runs = [run for run in read_rows(file) if run["problem_id"] in problems]
+        entries = read_rows(file)
+        if (
+            len({r["problem_id"] for r in entries}) != len(entries)
+            or len({(r["model"], r["approach"], r["version"]) for r in entries}) > 1
+        ):
+            raise ValueError(f"Mixed or duplicate runs in {file}")
+        runs = [
+            run for run in entries if run["problem_id"] in problems and not run.get("simulation")
+        ]
         if not runs:
             continue
         keys = {run["run_id"] for run in runs}
@@ -196,7 +207,45 @@ def summary(pilot: Pilot, folder: Path = RESULTS) -> str:
 
 
 def main() -> None:
-    print(summary(load_pilot(DATA)))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--state-dir", type=Path)
+    args = parser.parse_args()
+    pilot = load_pilot(DATA)
+    if not args.state_dir:
+        print(summary(pilot))
+        return
+    path = args.state_dir / "operations.sqlite3"
+    if not path.exists():
+        parser.error("Missing journal")
+    labels = pilot.references()
+    held = held_out(pilot)
+    with Journal(path).transaction() as db:
+        rows = db.execute(
+            "select output,manifest from operations join runs on run=id "
+            "where location='export' and output is not null order by run"
+        ).fetchall()
+    for output, manifest in rows:
+        row = json.loads(output)
+        key = row["problem_id"]
+        metrics = ranking_result(
+            key, [s["id"] for s in row["suggestions"]], labels.get(key)
+        ).metrics
+        print(
+            json.dumps(
+                {
+                    "evaluator": "pilot-v1",
+                    "run": row["run_id"],
+                    "case": key,
+                    "held_out": key in held,
+                    "labelled": labels.get(key) is not None,
+                    "configuration": row["version"],
+                    "repetition": json.loads(manifest)["settings"]["repetition"],
+                    "simulation": row["simulation"],
+                    "metrics": metrics,
+                    "usage": row["usage"],
+                }
+            )
+        )
 
 
 if __name__ == "__main__":

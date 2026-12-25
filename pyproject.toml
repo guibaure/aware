@@ -21,6 +21,9 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+service = []
+
 [project.urls]
 Repository = "https://github.com/guibaure/aware"
 Documentation = "https://github.com/guibaure/aware/tree/main/docs"

@@ -18,6 +18,7 @@ from examples.theorem_agent.model import ChatModel
 State = dict[str, Any]
 RESULTS = Path(__file__).resolve().parent / "results"
 APPROACHES = {
+    "team": "Researcher, ranker and critic",
     "rerank": "LLM choosing from IDF's first 20",
     "rerank-50": "LLM choosing from IDF's first 50",
     "agent": "LLM agent",

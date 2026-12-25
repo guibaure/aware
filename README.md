@@ -8,6 +8,8 @@
 
 AWARE is a Python library for building tool-using workflows, controlling external actions, recovering interrupted runs, and measuring outcomes. It has no runtime dependencies. The API is in alpha and may change before the first release.
 
+[Run the durable single-agent and team examples](docs/durable-execution.md) with a simulated model, then evaluate saved outputs without a model connection. The guide covers recovery guarantees, worker configuration and current limitations.
+
 ## What it provides
 
 - **Workflow execution** — Declare steps, branches and reusable subworkflows, or let an agent driver choose a tool.

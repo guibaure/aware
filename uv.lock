@@ -85,6 +85,7 @@ dev = [
 ]
 
 [package.metadata]
+provides-extras = ["service"]
 
 [package.metadata.requires-dev]
 dev = [
