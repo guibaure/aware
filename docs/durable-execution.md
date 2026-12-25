@@ -213,9 +213,10 @@ deferred leaves the run as `waiting_operation`.
 ### Decide from evidence
 
 `Session.observe` saves a result with its type, its subject, its source and its limits. The
-source is a completed operation of the run, or a closed child. `Session.record` saves an answer
-that the application already holds, such as a person's, as such an operation. An observation proves neither its
-truth nor the right to read it: a run reads its own and those of its closed direct children.
+source is a completed operation of the run, or a closed child. `Session.record` saves an
+answer that the application already holds, such as a person's, as a completed operation. An
+observation proves neither its truth nor the right to read it: a run reads its own and those
+of its closed direct children.
 
 `decide` chooses the next action of a run. A policy proposes actions from a `DecisionContext`:
 the objective, the observations, the capabilities, the deadline, the calls used, reserved and
@@ -333,8 +334,11 @@ response.
 
 A worker registers its components by versioned name. A workflow calls one with
 `execute.using("name-v1")`. A missed heartbeat marks an operation as suspect, but
-never repeats it. A worker that has finished a call keeps trying to deliver the reply
-for about 30 seconds, so a quick restart of the coordinator doesn't lose it.
+never repeats it. An idle worker asks for work again every 30 seconds. If the coordinator
+is unreachable, a worker keeps trying for about 30 seconds, so a quick restart loses
+neither the worker nor a finished reply. A worker that the coordinator started itself takes
+no more work once that process has died. A worker whose assignment was lost on the way
+receives it again only if the run still waits for it.
 
 In remote mode the pilot hosts the coordinator. Configure AWARE_BIND, AWARE_PORT,
 AWARE_CERT and AWARE_KEY on that host. Supply a random AWARE_WORKER_TOKEN of at
@@ -368,7 +372,7 @@ uv run --isolated --no-project --with dist/*.whl python -I -c "import aware"
 | Decisions | Stale contexts, forbidden evidence, concurrent decisions, a stop between a decision and its call, and the budget of the reserved call | Rules are application code: they run inside the transaction and must be quick and free of side effects |
 | Linked runs | Origin and reason, one budget across several links, uncertain calls, reuse by stated dependency | The engine compares the stated dependencies. It can't tell whether one is missing |
 | Reruns | A repetition of a completed run, which can take over its artifacts with `Artifacts.adopt` | The artifacts of its children aren't covered |
-| Workers | Separate processes, TLS on loopback, repeated requests, a disconnected client, a coordinator killed during a call, a run cancelled before its call is assigned | One coordinator, without failover. Workers must be restarted after a long outage |
+| Workers | Separate processes, TLS on loopback, repeated requests, a disconnected client, a coordinator killed during a call, idle workers, a call cancelled, replaced or timed out before a worker receives it | One coordinator, without failover. Workers must be restarted after a long outage |
 | Agents | Ordered joins, failures, cancellation, output contracts, capabilities, resolutions, nested budgets | The grant of an existing child can't grow |
 | Matching | A stop after every commit, with the same results as a direct run for each outcome, and complete filter logs | Each run prepares its own catalogue |
 | Evaluation | A new score from saved outputs, separate repetitions | The scores of simulated models say nothing about LLM quality |

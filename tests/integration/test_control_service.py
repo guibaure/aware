@@ -2,11 +2,15 @@ import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
+from socket import socket
 from threading import Event
 from time import sleep
+from types import SimpleNamespace
 
 import pytest
 
+import aware.service
+import aware.worker
 from aware import ExecutionManifest, Journal, OperationResult
 from aware.config import resolve
 from aware.control import Workflow
@@ -237,6 +241,155 @@ def test_stale_owner_before_assignment(tmp_path, action):
             with pytest.raises(RuntimeError, match="Stale owner"):
                 submitted.result(timeout=2)
         assert claim.result(timeout=2) == {}
+
+
+def test_an_idle_worker_stays_available(tmp_path, monkeypatch):
+    polls = []
+
+    def connect(host, port, timeout):
+        polls.append(timeout)
+        return HTTPConnection(host, port, timeout=0.5)
+
+    monkeypatch.setattr(aware.worker, "HTTPConnection", connect)
+    monkeypatch.setattr(aware.worker, "RECONNECT", ())
+    monkeypatch.setattr(aware.service, "POLL", 0.1)
+    run = Journal(tmp_path / "db", RULES).open(
+        "job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
+    )
+    components = {"double-v1": lambda x: x * 2}
+    with (
+        ThreadPoolExecutor(1) as pool,
+        coordinator(None, 5, 1, WORKER, journal=run.journal) as transport,
+    ):
+        port = transport.address[1]
+        worker = pool.submit(aware.worker.work, port, WORKER, None, registry=components)
+        for _ in range(200):
+            if len(polls) > 12 or worker.done():
+                break
+            sleep(0.05)
+        assert not worker.done()  # It has waited for more than two client timeouts.
+        assert run.perform("ask", {"x": 2}, transport.using("double-v1"), int) == 4
+    assert worker.result() is None
+
+
+def test_an_idle_worker_survives_a_restart_of_the_coordinator(tmp_path, monkeypatch):
+    monkeypatch.setattr(aware.worker, "RECONNECT", (0.2,) * 20)
+    run = Journal(tmp_path / "db", RULES).open(
+        "job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
+    )
+    with socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        address = unused.getsockname()
+    components = {"double-v1": lambda x: x * 2}
+    with ThreadPoolExecutor(1) as pool:
+        worker = pool.submit(aware.worker.work, address[1], WORKER, None, registry=components)
+        sleep(0.5)
+        assert not worker.done()
+        with coordinator(None, 5, 1, WORKER, address, journal=run.journal) as transport:
+            assert run.perform("ask", {"x": 2}, transport.using("double-v1"), int) == 4
+
+
+def test_a_worker_leaves_with_the_process_that_started_it(monkeypatch):
+    dead = SimpleNamespace(is_alive=lambda: False)
+    monkeypatch.setattr(aware.worker, "parent_process", lambda: dead)
+    monkeypatch.setattr(aware.worker, "request", lambda *_: pytest.fail("It asked for work"))
+    aware.worker.work(1, WORKER, None, registry={}, attached=True)
+
+
+def test_an_abandoned_poll_takes_no_work(tmp_path):
+    run = Journal(tmp_path / "db", RULES).open(
+        "job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
+    )
+    with (
+        ThreadPoolExecutor(3) as pool,
+        coordinator(None, 1, 1, WORKER, journal=run.journal) as transport,
+    ):
+        abandoned = pool.submit(transport.claim, {"request_id": "old", "worker": "one"})
+        with transport.condition:
+            assert transport.condition.wait_for(lambda: transport.polls, 2)
+        current = pool.submit(transport.claim, {"request_id": "new", "worker": "one"})
+        assert abandoned.result(timeout=2) == {"idle": True}
+        waiting = pool.submit(run.perform, "ask", {"x": 1}, transport, str)
+        assert current.result(timeout=2)["inputs"] == {"x": 1}
+        assert isinstance(waiting.exception(timeout=3), TimeoutError)
+
+
+def test_an_assignment_lost_on_the_way_reaches_the_worker(tmp_path, monkeypatch):
+    lost = []
+
+    class Lossy(HTTPConnection):
+        def getresponse(self):
+            response = super().getresponse()
+            if len(lost) < 3:
+                lost.append(response.status)
+                raise ConnectionResetError
+            return response
+
+    monkeypatch.setattr(aware.worker, "HTTPConnection", Lossy)
+    monkeypatch.setattr(aware.worker, "RECONNECT", (0.01,) * 5)
+    run = Journal(tmp_path / "db", RULES).open(
+        "job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
+    )
+    components = {"double-v1": lambda x: x * 2}
+    with (
+        ThreadPoolExecutor(2) as pool,
+        coordinator(None, 2, 1, WORKER, journal=run.journal) as transport,
+    ):
+        answer = pool.submit(run.perform, "ask", {"x": 2}, transport.using("double-v1"), int)
+        with transport.condition:
+            assert transport.condition.wait_for(lambda: transport.pending, 2)
+        pool.submit(
+            aware.worker.work, transport.address[1], WORKER, None, once=True, registry=components
+        )
+        assert answer.result(timeout=5) == 4
+    assert lost == [200] * 3
+
+
+@pytest.mark.parametrize("event", ["cancel", "takeover", "timeout", "restart"])
+def test_a_lost_assignment_is_not_replayed_once_stale(tmp_path, event):
+    journal = Journal(tmp_path / "db", RULES)
+    spec = ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
+    run = journal.open("job", spec)
+    lost = {"request_id": "take", "worker": "one"}
+    timeout = 0.5 if event == "timeout" else 5
+    with ThreadPoolExecutor(1) as pool:
+        with coordinator(None, timeout, 1, WORKER, journal=journal) as transport:
+            waiting = pool.submit(run.perform, "ask", {}, transport, str)
+            job = post(transport.address, "/assignment", lost, WORKER)
+            assert post(transport.address, "/assignment", lost, WORKER) == job
+            if event == "cancel":
+                run.cancel()
+            elif event == "takeover":
+                journal.open("job", spec)
+            elif event == "timeout":
+                assert isinstance(waiting.exception(timeout=2), TimeoutError)
+            if event != "restart":
+                assert post(transport.address, "/assignment", lost, WORKER) == {"idle": True}
+                assert waiting.exception(timeout=2)
+        if event == "restart":
+            with coordinator(None, 5, 1, WORKER, journal=journal) as transport:
+                assert post(transport.address, "/assignment", lost, WORKER) == {"idle": True}
+
+
+def test_a_replaced_attempt_is_not_replayed(tmp_path):
+    journal = Journal(tmp_path / "db", RULES)
+    run = journal.open("job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE))
+    lost, fresh = ({"request_id": name, "worker": "one"} for name in ("lost", "fresh"))
+    with (
+        ThreadPoolExecutor(2) as pool,
+        coordinator(None, 5, 1, WORKER, journal=journal) as transport,
+    ):
+        first = pool.submit(run.perform, "ask", {}, transport, str)
+        job = post(transport.address, "/assignment", lost, WORKER)
+        second = pool.submit(run.perform, "ask", {}, transport, str, retry=True)
+        replacement = post(transport.address, "/assignment", fresh, WORKER)
+        assert replacement["attempt"] != job["attempt"]
+        assert post(transport.address, "/assignment", lost, WORKER) == {"idle": True}
+        with pytest.raises(RuntimeError, match="Stale owner"):
+            first.result(timeout=2)
+        auth = {key: replacement[key] for key in ("attempt", "lease", "revision")}
+        post(transport.address, "/result", {**auth, "request_id": "r", "raw": "done"}, WORKER)
+        assert second.result(timeout=2) == "done"
 
 
 def test_disconnected_start_runs_once(tmp_path):

@@ -29,6 +29,7 @@ from aware.execution import (
 from aware.worker import work
 
 Authorise = Callable[[str, str], bool]
+POLL = 30.0  # Seconds without work before a worker must ask again. Its client waits longer.
 
 
 class Transport:
@@ -42,6 +43,7 @@ class Transport:
         self.component = component
         self.condition = Condition()
         self.pending: dict[str, Payload | RuntimeError | None] = {}
+        self.polls: dict[str, object] = {}
         self.stopping = False
 
     def __call__(self, op: OperationContext) -> OperationResult:
@@ -98,33 +100,26 @@ class Transport:
                 del self.pending[op.attempt]
 
     def claim(self, body: Payload) -> Payload:
-        """Issue at most one lease per attempt and replay lost acknowledgements."""
+        """Issue at most one lease per attempt and replay lost acknowledgements.
+
+        Returns:
+            A job, `{"idle": True}` if the worker must ask again, or nothing if the coordinator
+            stops. A lost acknowledgement isn't replayed if the run no longer waits for the job.
+        """
         worker = field(body, "worker")
         components = body.get("components", ["chat-v1"])
         if not isinstance(components, list) or not all(isinstance(c, str) for c in components):
             raise ValueError("Invalid components")
 
         def take() -> Payload:
-            for attempt, reply in self.pending.items():
-                if reply is not None:
-                    continue
+            for attempt in self.pending:
                 row = db.execute(
-                    "select job,component,generation,exists("
-                    "select 1 from events where run=runs.id and kind='cancelled'"
-                    ") or exists("
-                    "select 1 from attempts a join operations o using(run,location) "
-                    "where a.id=deliveries.attempt and o.attempt<>a.id"
-                    ") from deliveries "
-                    "left join runs on runs.id=deliveries.owner "
-                    "where attempt=? and worker is null",
+                    "select job,component from deliveries where attempt=? and worker is null",
                     (attempt,),
                 ).fetchone()
                 if row and row[1] in components:
                     job = dict(json.loads(row[0]))
-                    generation, superseded = row[2:]
-                    if superseded or (generation is not None and generation != job["generation"]):
-                        self.pending[attempt] = RuntimeError("Stale owner")
-                        self.condition.notify_all()
+                    if self._stale(db, job):
                         continue
                     db.execute(
                         "update deliveries set worker=?,heartbeat=? where attempt=?",
@@ -133,16 +128,45 @@ class Transport:
                     return job
             raise LookupError("No current job")
 
+        deadline, poll = time.monotonic() + POLL, object()
         with self.condition:
+            # A worker asks once at a time, so its earlier request has lost its connection.
+            self.polls[worker] = poll
             while not self.stopping:
+                if self.polls[worker] is not poll:
+                    return {"idle": True}
                 try:
                     with self.journal.transaction() as db:
-                        return mutate(db, "worker", "/assignment", body, take)
+                        job = mutate(db, "worker", "/assignment", body, take)
+                        return {"idle": True} if self._stale(db, job) else job
                 except KeyError:
                     raise
                 except LookupError:
-                    self.condition.wait(1)
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return {"idle": True}
+                    self.condition.wait(min(1, left))
             return {}
+
+    def _stale(self, db: sqlite3.Connection, job: Payload) -> bool:
+        """Whether nobody waits for a job any more. Stop its executor if its run has moved on."""
+        attempt = job["attempt"]
+        if attempt not in self.pending or self.pending[attempt] is not None:
+            return True
+        generation, superseded = db.execute(
+            "select generation,exists("
+            "select 1 from events where run=runs.id and kind='cancelled'"
+            ") or exists("
+            "select 1 from attempts a join operations o using(run,location) "
+            "where a.id=deliveries.attempt and o.attempt<>a.id"
+            ") from deliveries left join runs on runs.id=deliveries.owner where attempt=?",
+            (attempt,),
+        ).fetchone()
+        if superseded or (generation is not None and generation != job["generation"]):
+            self.pending[attempt] = RuntimeError("Stale owner")
+            self.condition.notify_all()
+            return True
+        return False
 
     def receive(self, path: str, body: Payload, role: str) -> Payload:
         """Check a lease before saving a result, heartbeat or run-scoped artifact."""
@@ -339,7 +363,9 @@ def coordinator(
             )
         pool = stack.enter_context(ThreadPoolExecutor(parallelism))
         workers = [
-            get_context("spawn").Process(target=work, args=(server.server_port, token, model))
+            get_context("spawn").Process(
+                target=work, args=(server.server_port, token, model), kwargs={"attached": True}
+            )
             for _ in range(parallelism if model is not None else 0)
         ]
         thread = Thread(target=server.serve_forever, args=(0.05,))
