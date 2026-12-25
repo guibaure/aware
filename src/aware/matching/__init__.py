@@ -5,6 +5,7 @@ from aware.matching.contracts import (
     CandidateBatch,
     ComponentRequirements,
     ComponentSelection,
+    Decision,
     MatchResult,
     PipelineOutcome,
     PipelineResult,
@@ -20,14 +21,14 @@ from aware.matching.contracts import (
 )
 from aware.matching.engine import ComponentRegistry, Pipeline
 from aware.matching.execution import compile_matching_workflow
-from aware.matching.filtering import Decision, FilterResult, filter_stage, require_representation
+from aware.matching.filtering import FilterResult, filter_stage, require_representation
 from aware.matching.preparation import (
     BuilderPreparation,
     PreparedRepresentation,
     RepresentationBuilder,
 )
 from aware.matching.retrieval import FusionRetriever, RefinedRetriever
-from aware.matching.transitions import model_call
+from aware.matching.transitions import DecisionRequiredError, model_call
 from aware.matching.workflow import (
     MatchContext,
     MatchingWorkflow,
@@ -46,6 +47,7 @@ __all__ = [
     "ComponentRequirements",
     "ComponentSelection",
     "Decision",
+    "DecisionRequiredError",
     "FilterResult",
     "FusionRetriever",
     "MatchContext",

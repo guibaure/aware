@@ -33,12 +33,12 @@ class CountingClient(ModelAPI):
         self.calls = 0
         self.texts = 0
 
-    def embed(self, model: str, texts: list[str]) -> list[list[float]]:
+    def embeddings(self, model: str, texts: list[str]) -> dict[str, Any]:
         if self.offline:
             raise RuntimeError("Embedding cache miss in offline mode")
         self.calls += 1
         self.texts += len(texts)
-        return super().embed(model, texts)
+        return super().embeddings(model, texts)
 
 
 def ranking_digest(rankings: dict[str, list[str]]) -> str:

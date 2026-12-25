@@ -1,21 +1,11 @@
 """Ordered evidence for every filtering decision."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from aware.matching.contracts import CandidateBatch
+from aware.matching.contracts import CandidateBatch, Decision
+from aware.matching.transitions import DecisionRequiredError
 from aware.matching.workflow import MatchContext, MatchStage
-
-
-@dataclass(frozen=True)
-class Decision:
-    """Record the original ID, rule, rationale and supporting references."""
-
-    identity: str
-    verdict: str
-    rule: str
-    reason: str
-    evidence: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -25,7 +15,7 @@ class FilterResult:
     decisions: tuple[Decision, ...]
 
     def apply(self, batch: CandidateBatch, *, indeterminate: str) -> CandidateBatch:
-        """Select candidates and preserve their scores and decision evidence."""
+        """Select candidates, and add these decisions to those of earlier filters."""
         if indeterminate not in ("retain", "exclude", "pause"):
             raise ValueError("Declare indeterminate policy")
         if tuple(d.identity for d in self.decisions) != batch.identities:
@@ -39,13 +29,13 @@ class FilterResult:
             ):
                 raise ValueError("Invalid decision")
             if d.verdict == "indeterminate" and indeterminate == "pause":
-                raise RuntimeError("Decision required")
+                raise DecisionRequiredError(f"{d.rule}: {d.identity}")
             if d.verdict == "retained" or (
                 d.verdict == "indeterminate" and indeterminate == "retain"
             ):
                 kept.append(item)
-        return CandidateBatch(
-            tuple(kept), {**batch.source_provenance, "filter": self.decisions}, batch.snapshots
+        return replace(batch, candidates=tuple(kept)).with_decisions(
+            (*batch.decisions, *self.decisions)
         )
 
 

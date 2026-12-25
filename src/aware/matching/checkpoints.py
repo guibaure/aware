@@ -9,6 +9,7 @@ from aware.execution import encode
 from aware.matching.contracts import (
     Candidate,
     CandidateBatch,
+    Decision,
     MatchResult,
     PipelineBatchResult,
     PipelineOutcome,
@@ -20,7 +21,7 @@ from aware.matching.contracts import (
     StageOutcome,
     StageSnapshot,
 )
-from aware.matching.filtering import Decision, FilterResult
+from aware.matching.filtering import FilterResult
 from aware.matching.lexical import _LexicalFeatures
 
 TYPES: dict[str, Any] = {

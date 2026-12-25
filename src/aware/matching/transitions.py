@@ -39,6 +39,10 @@ class RecoveryError(RuntimeError):
     """Stop the runner without treating a missing receipt as a failed ranking."""
 
 
+class DecisionRequiredError(RuntimeError):
+    """A person or an application must decide before this stage can continue."""
+
+
 def checkpoint(name: str, invoke: Callable[..., T], *args: Any) -> T:
     """Memoise deterministic transitions and explicitly declared opaque model stages."""
     scope = _current.get()
@@ -61,7 +65,10 @@ def checkpoint(name: str, invoke: Callable[..., T], *args: Any) -> T:
             if row[0] != scope.identity:
                 raise RecoveryError("Matching input changed")
             return cast(T, codec.decode(row[1]))
-        result = invoke(*args)
+        try:
+            result = invoke(*args)
+        except DecisionRequiredError as exc:
+            raise RecoveryError(f"Decision required by {name}: {exc}") from exc
         try:
             encoded = codec.encode(result)
             with session.change(path, "checkpoint") as db:

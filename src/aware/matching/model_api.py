@@ -25,7 +25,7 @@ from aware.matching import (
 )
 from aware.matching.catalogue import SQLiteCatalogue
 from aware.matching.lexical import lexical_pipeline
-from aware.matching.transitions import model_call
+from aware.matching.transitions import RecoveryError, checkpoint, model_call
 
 
 def _text(value: object, project: Callable[[object], str] | None) -> str:
@@ -105,11 +105,28 @@ class ModelAPI:
             RuntimeError: If the server returns another status than HTTP 200.
             ValueError: If the response lacks a vector.
         """
-        data = self._post("embeddings", {"model": model, "input": texts})["data"]
-        ordered = sorted(data, key=lambda row: row["index"])
-        if [row["index"] for row in ordered] != list(range(len(texts))):
+        vectors = _vectors(self.embeddings(model, texts))
+        if len(vectors) != len(texts):
             raise ValueError("Incomplete embedding response")
-        return [row["embedding"] for row in ordered]
+        return vectors
+
+    def embeddings(self, model: str, texts: list[str]) -> dict[str, Any]:
+        """Embed some texts in one request, and return the whole response.
+
+        The semantic stage calls this method, so that a durable run saves the response and its
+        usage before reading the vectors.
+
+        Args:
+            model: Name of the embedding model.
+            texts: The texts.
+
+        Returns:
+            The response of the server. The vectors are in `data`.
+
+        Raises:
+            RuntimeError: If the server returns another status than HTTP 200.
+        """
+        return self._post("embeddings", {"model": model, "input": texts})
 
     def chat(
         self, model: str, messages: Sequence[Mapping[str, object]], **options: object
@@ -166,7 +183,8 @@ class ModelAPI:
                 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
                 store = SQLiteCatalogue(directory / "embeddings.sqlite3")
         return semantic_stage(
-            lambda chunk: self.embed(model, chunk),
+            lambda chunk: self.embeddings(model, chunk),
+            read=_vectors,
             top_k=top_k,
             batch_size=batch_size,
             store=store,
@@ -228,6 +246,13 @@ class ModelAPI:
         return rerank_stage(order, limit=limit)
 
 
+def _vectors(response: Mapping[str, Any]) -> list[list[float]]:
+    ordered = sorted(response["data"], key=lambda row: row["index"])
+    if [row["index"] for row in ordered] != list(range(len(ordered))):
+        raise ValueError("Incomplete embedding response")
+    return [row["embedding"] for row in ordered]
+
+
 def _unit(row: Sequence[float]) -> list[float]:
     if any(type(x) not in (int, float) for x in row):
         raise ValueError("Invalid embedding")
@@ -238,9 +263,10 @@ def _unit(row: Sequence[float]) -> list[float]:
 
 
 def semantic_stage(
-    embed: Callable[[list[str]], Sequence[Sequence[float]]],
+    embed: Callable[[list[str]], Any],
     *,
     top_k: int,
+    read: Callable[[Any], Sequence[Sequence[float]]] | None = None,
     batch_size: int = 32,
     store: SQLiteCatalogue | None = None,
     cache_queries: bool = True,
@@ -251,8 +277,10 @@ def semantic_stage(
     """Rank eligible texts by cosine similarity, embedding each query once.
 
     Args:
-        embed: Returns one vector per text, in order.
+        embed: Returns one vector per text, in order, or a response that `read` understands.
         top_k: Number of candidates to keep.
+        read: Extracts the vectors from the response of `embed`. A durable run saves the
+            response first, so a malformed one keeps its evidence and its usage.
         batch_size: Largest number of texts in a call to `embed`.
         store: Where to cache the vectors. None disables the cache.
         cache_queries: Whether to cache the vectors of queries too.
@@ -279,14 +307,20 @@ def semantic_stage(
         query, *documents = texts
         reusable = [query, *documents] if cache_queries else documents
         cached = store.vectors(space, reusable) if store else {}
-        missing = list(dict.fromkeys(t for t in reusable if t not in cached))
-        pending = missing if cache_queries else [query, *missing]
+        # The cache can change before a resume, which must repeat the same requests.
+        missing = checkpoint(
+            "embedding-plan", lambda: tuple(dict.fromkeys(t for t in reusable if t not in cached))
+        )
+        if any(t not in cached and t not in missing for t in reusable):
+            raise RecoveryError("The embedding cache lost vectors that this run relies on")
+        pending = list(missing if cache_queries else (query, *missing))
         vectors: list[list[float]] = []
         for start in range(0, len(pending), batch_size):
             chunk = pending[start : start + batch_size]
-            rows = model_call(
+            reply = model_call(
                 f"embed-{start}", {"space": space, "texts": chunk}, partial(embed, chunk)
             )
+            rows = read(reply) if read else reply
             if len(rows) != len(chunk):
                 raise ValueError("Missing vectors")
             vectors.extend(_unit(row) for row in rows)
