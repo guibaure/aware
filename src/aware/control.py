@@ -22,7 +22,7 @@ from aware.execution import (
     digest,
     encode,
 )
-from aware.objectives import ObjectiveSpec
+from aware.objectives import ObjectiveSpec, unassessed
 
 Payload = dict[str, Any]
 
@@ -91,7 +91,8 @@ class Control:
     def status(self, db: sqlite3.Connection, key: str) -> Payload:
         """Report heartbeat expiry as suspicion only, and why a paused run stopped."""
         row = db.execute(
-            "select status,revision,state,acceptance from controls join runs on id=run where run=?",
+            "select status,revision,state,acceptance,manifest "
+            "from controls join runs on id=run where run=?",
             (key,),
         ).fetchone()
         if not row:
@@ -104,6 +105,7 @@ class Control:
           where o.run in (select id from tree) and o.output is null""",
             (key,),
         ).fetchall()
+        objective = ExecutionManifest.decode(row[4]).objective
         reason = db.execute(
             "select kind from events where run=? and kind like 'paused:%' "
             "order by revision desc limit 1",
@@ -115,7 +117,7 @@ class Control:
             "reason": reason[0].removeprefix("paused:") if row[0] == "paused" else None,
             "revision": row[1],
             "output": json.loads(row[2]) if row[0] == "completed" else None,
-            "acceptance": json.loads(row[3]) if row[3] else None,
+            "acceptance": json.loads(row[3]) if row[3] else asdict(unassessed(objective)),
             "pending": [
                 {
                     "run": r,
@@ -149,8 +151,14 @@ class Control:
                 )
                 if "replaces" in body:
                     replaced = field(body, "replaces")
+                    if type(body["revision"]) is not int:
+                        raise ValueError("Invalid revision")
                     session = self.journal.fork(
-                        replaced, key, manifest, reason=field(body, "reason")
+                        replaced,
+                        key,
+                        manifest,
+                        reason=field(body, "reason"),
+                        revision=body["revision"],
                     )
                     db.execute(
                         "update controls set status='cancelled' "

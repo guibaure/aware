@@ -243,7 +243,13 @@ class Journal:
             return Session(self, key, row[0], row[1], json.loads(current)["settings"])
 
     def fork(
-        self, predecessor: str, key: str, manifest: ExecutionManifest, *, reason: str
+        self,
+        predecessor: str,
+        key: str,
+        manifest: ExecutionManifest,
+        *,
+        reason: str,
+        revision: int | None = None,
     ) -> "Session":
         """Start a run that replaces another one, or open it again.
 
@@ -258,9 +264,11 @@ class Journal:
             key: Identifier of the new run.
             manifest: What changes, and what stays the same.
             reason: Why the run was replaced.
+            revision: The revision of the predecessor that the caller has read. By default, any.
 
         Raises:
-            RuntimeError: If `key` is already another run.
+            RuntimeError: If `key` is already another run, or if the predecessor has progressed
+                since the given revision.
             ValueError: If the reason is missing, if the predecessor is a child or doesn't
                 exist, or if the saved link or manifest differs.
         """
@@ -279,6 +287,8 @@ class Journal:
                 ).fetchone()
                 if not row:
                     raise ValueError("Expected a run other than a child")
+                if revision is not None and revision != row[0]:
+                    raise RuntimeError("Stale revision")
                 if not db.execute(
                     "select 1 from events where run=? and kind in ('terminal','cancelled')",
                     (predecessor,),

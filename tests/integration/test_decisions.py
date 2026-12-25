@@ -484,10 +484,17 @@ def test_a_client_replaces_a_paused_run(journal):
     request = {"run": "old", "request_id": "one", "definition": "flow", "input": 1}
     control.command("/start", request, queued.append)
     control.advance(queued.pop(), lose)
-    assert control.command("/status", {"run": "old"}, pytest.fail)["status"] == "paused"
+    status = control.command("/status", {"run": "old"}, pytest.fail)
+    assert (status["status"], status["acceptance"]["verdict"]) == ("paused", "indeterminate")
+    assert status["acceptance"]["criteria"] == {"has_output": "indeterminate"}
 
-    request = {"run": "new", "request_id": "two", "definition": "flow", "input": 2}
-    control.command("/start", {**request, "replaces": "old", "reason": "typo"}, queued.append)
+    link = {"replaces": "old", "reason": "typo", "revision": status["revision"]}
+    request = {"run": "new", "request_id": "two", "definition": "flow", "input": 2, **link}
+    for revision, error in (None, ValueError), (status["revision"] - 1, RuntimeError):
+        with pytest.raises(error, match=r"(?i)revision"):
+            control.command("/start", {**request, "revision": revision}, pytest.fail)
+    assert control.command("/status", {"run": "old"}, pytest.fail) == status
+    control.command("/start", request, queued.append)
     assert control.command("/status", {"run": "old"}, pytest.fail)["status"] == "cancelled"
     (session,) = queued
     assert session.replaces() == ("old", "typo")
@@ -683,12 +690,14 @@ def test_a_failed_child_reserves_nothing(journal):
 
 def test_reuse_after_another_input_needs_dependencies(journal):
     control = Control(journal, {"flow": Workflow(OBJECTIVE, lambda *_: "done")}, 10)
-    queued = []
-    for run, extra in ("alice", {}), ("bob", {"replaces": "alice", "reason": "typo"}):
+    queued, extra = [], {}
+    for run in "alice", "bob":
         request = {"run": run, "request_id": run, "definition": "flow", "input": run}
         control.command("/start", {**request, **extra}, queued.append)
         if run == "alice":
-            item = observe(queued.pop())
+            replaced = queued.pop()
+            item = observe(replaced)
+            extra = {"replaces": "alice", "reason": "typo", "revision": replaced.revision}
     with pytest.raises(ValueError):
         queued[0].adopt(item.identity)
     with pytest.raises(ValueError):
