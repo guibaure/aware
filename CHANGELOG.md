@@ -116,4 +116,6 @@ All notable changes are recorded here. The format follows
 - `resolution="completed"` left the operation of the step pending in the journal, so the run could
   not complete.
 - An opaque matching stage that calls a model was counted twice against the budget.
+- On Python 3.11, children that ran in parallel could block each other for five seconds, then stop
+  with "database is locked".
 - The saved request of `ModelAPI.reranker` lacked its response format.

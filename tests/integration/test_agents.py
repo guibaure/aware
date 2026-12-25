@@ -4,6 +4,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
+from time import sleep
 
 import pytest
 
@@ -279,6 +280,17 @@ def test_children_that_delegate_together_never_exceed_the_grant(tmp_path):
     schedule(parent, "g", SPECS, work)
     assert parent.usage()["calls"] == 4
     assert (parent.context().used, parent.context().left) == (4, 0)
+
+
+def test_a_transaction_reads_an_objective_while_another_session_waits(tmp_path):
+    journal, _, parent = start(tmp_path)
+    first, second = (child_session(parent, key) for key in delegate(parent, "g", SPECS))
+    with ThreadPoolExecutor(1) as pool:
+        with journal.transaction():
+            waiting = pool.submit(lambda: second.objective)
+            sleep(0.2)  # Without it, the test could pass by luck, but never fail.
+            assert first.objective == OBJECTIVE.within(parent.objective)
+        assert waiting.result() == first.objective
 
 
 def test_one_worker_process_serves_a_group_whose_parent_waits(tmp_path):
