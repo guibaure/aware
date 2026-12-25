@@ -14,7 +14,8 @@ flowchart LR
     model -->|submit| check[Check by rule]
     check --> score[Precision and recall]
     check --> person[A person accepts or rejects]
-    person --> decisions[(decisions.jsonl)]
+    person --> decisions[(operations.sqlite3)]
+    decisions --> export[(decisions.jsonl)]
     decisions -->|similar theorems| model
 ```
 
@@ -35,7 +36,7 @@ Then fill in the three lines of `.env`. Git ignores this file, and variables of 
 | `MODEL_API_KEY` | your key | your key | empty |
 | `AGENT_MODEL` | `claude-sonnet-5-6`, for example | `gpt-6.2-sol`, for example | a model you pulled |
 
-Another server works too if it offers the `chat/completions` endpoint of the OpenAI API and accepts `max_completion_tokens`. [Mistral's API](https://docs.mistral.ai/api/endpoint/chat) calls this field `max_tokens`: change the word in `agent.py`. The agent exchanges plain JSON messages with the model rather than [tool calls](https://developers.openai.com/api/docs/guides/function-calling), which some OpenAI models accept on another endpoint only.
+Another server works too if it offers the `chat/completions` endpoint of the OpenAI API and accepts `max_completion_tokens`. [Mistral's API](https://docs.mistral.ai/api/endpoint/chat) calls this field `max_tokens`: change the word in `durable.py`. The agent exchanges plain JSON messages with the model rather than [tool calls](https://developers.openai.com/api/docs/guides/function-calling), which some OpenAI models accept on another endpoint only.
 
 On a graphics card with less than 24 GiB, Ollama gives a model about 4,000 tokens of context, and one theorem often takes several times more. Start it with [`OLLAMA_CONTEXT_LENGTH=64000 ollama serve`](https://docs.ollama.com/context-length).
 
@@ -47,7 +48,7 @@ On a graphics card with less than 24 GiB, Ollama gives a model about 4,000 token
    uv run python -m examples.theorem_agent.run --limit 3
    ```
 
-2. Run the others. Expect a few hundred requests. You can stop with Ctrl-C and repeat the command: it continues from the last saved step, without asking again for the answers it has.
+2. Run the others. Expect a few hundred requests. You can stop with Ctrl-C and repeat the command. The journal saves each raw reply before the agent reads it. The command reuses saved replies. If a reply was lost, check with the provider before adding `--retry-uncertain`. You may pay twice.
 
    ```console
    uv run python -m examples.theorem_agent.run
@@ -144,7 +145,11 @@ The rules remove nothing. The page shows what the known proof cites only once yo
 
 ## Learn from the decisions
 
-Each run is a [workflow with checkpoints](../../docs/architecture.md#run-lifecycle) whose last step waits for a person's approval. Saving a review gives this approval, and adds one line per suggestion to `results/decisions.jsonl`: the decision, your note, your name and your role. Commit this file and `results/runs/` to share them. If the repository is public, give a pseudonym.
+The journal in `results/operations.sqlite3` saves each review once. You can also review published runs from another machine. Use `--offline` to review the placeholder when both sets of runs exist.
+
+Each command exports its runs to `results/runs/`. Reviews go to `results/decisions.jsonl`, one line per suggestion. The placeholder keeps both exports under `results/placeholder/`. Set `--state-dir` or `AWARE_STATE_DIR` to use another folder in place of `results`.
+
+Repeat a run command to rebuild its export. Open the review page to rebuild the decisions. It keeps shared decisions too. Commit the JSONL files to share them. If the repository is public, give a pseudonym.
 
 `agent-with-decisions` shows the model the decisions on the three most similar theorems. It leaves out theorems of the same family, which could give the answer away. The declarations that people accept although the known proof does not cite them are new labels for the dataset, and the comparison counts them.
 
@@ -161,7 +166,7 @@ Each run is a [workflow with checkpoints](../../docs/architecture.md#run-lifecyc
 | Path | Contents |
 | --- | --- |
 | `model.py` | The settings of `.env`, and the placeholder. |
-| `agent.py` | The instructions, the tools, the rules, the objective, the policy, and the workflow that ends in a review. |
+| `agent.py` | The instructions, the tools, the rules, the objective, and the policy. |
 | `run.py` | Runs the approaches that need a model. |
 | `durable.py` | Runs them on the operation journal, alone or as a team. |
 | `rule.py` | Records a person's ruling on an objection. |

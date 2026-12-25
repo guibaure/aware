@@ -40,6 +40,7 @@ from aware.execution import (
     OperationResult,
     PendingOperation,
     Session,
+    StaleDecisionError,
     UncertainOperationError,
 )
 from aware.matching import MatchingWorkflow, index_records
@@ -112,6 +113,7 @@ __all__ = [
     "SQLiteBenchmarkStore",
     "SQLiteRunStore",
     "Session",
+    "StaleDecisionError",
     "Step",
     "Subworkflow",
     "UncertainOperationError",

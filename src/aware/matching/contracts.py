@@ -249,7 +249,8 @@ class Decision:
         verdict: "retained", "excluded" or "indeterminate".
         rule: The rule applied.
         reason: Why the rule gives this verdict.
-        evidence: References that support it.
+        evidence: References that support it. An exclusion requires at least one. Without
+            enough evidence, the verdict is "indeterminate".
     """
 
     identity: str

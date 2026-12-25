@@ -92,6 +92,7 @@
 *.pkl
 *.sqlite
 *.sqlite3
+*.sqlite3-*
 !/examples/math_results_pilot/results/embeddings.sqlite3
 *.tdb
 *.DS_Store
@@ -114,3 +115,4 @@ __pycache__/
 /dist/
 
 .aware/
+/examples/theorem_agent/results/.coordinator

@@ -9,29 +9,32 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 import pytest
 
+from aware.config import resolve
+from aware.execution import ExecutionManifest, Journal, OperationResult
 from aware.matching.model_api import ModelAPI
 from examples.math_results_pilot.pilot import DATA, load_pilot, symbols
-from examples.theorem_agent import run
+from examples.theorem_agent import durable, run
 from examples.theorem_agent.agent import (
     FIRST_VERSIONS,
+    OBJECTIVE,
     REPLIES,
     RESULTS,
+    RULES,
     Series,
-    agent_tools,
-    append_rows,
     find,
-    make_runner,
     parse_call,
     read_rows,
     reviewed_examples,
 )
 from examples.theorem_agent.evaluate import ENOUGH, HELD_OUT, held_out, report, summary
 from examples.theorem_agent.model import SETTINGS, Placeholder, connect, settings
-from examples.theorem_agent.review import Reviews, address, make_server
+from examples.theorem_agent.review import Reviews, address, make_server, saved_decisions
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
@@ -75,8 +78,34 @@ def suggestion(result_id, theorem_quote="", declaration_quote="", reason="Becaus
 
 def start(pilot, folder, model, problem="math-001", series=None):
     series = series or Series("agent", "m")
-    runner = make_runner(folder, agent_tools(pilot, model, "m"))
-    return runner.start(series.start_state(pilot, problem), run_id=f"{series.label}:{problem}")
+    options, origins = resolve({}, {}, None)
+    journal = Journal(folder / "operations.sqlite3", RULES)
+    session = journal.open(
+        f"{series.label}:{problem}", ExecutionManifest(series.version, options, origins, OBJECTIVE)
+    )
+
+    def execute(op):
+        raw = model.chat(**op.inputs)
+        return OperationResult(raw, raw.get("usage", {}))
+
+    return SimpleNamespace(state=durable.single(pilot, problem, series, session, execute))
+
+
+def execute(pilot, folder, model, series, limit, retry=False):
+    options, origins = resolve({"state_dir": str(folder)}, {}, None)
+    with (
+        patch.object(durable, "load_pilot", return_value=pilot),
+        patch.object(durable, "connect", return_value=(model, series.model)),
+        patch.object(durable, "summary", return_value=""),
+    ):
+        durable.run(options, origins, [series.approach], limit, False, None, None, retry)
+
+
+def append_rows(file, rows):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with file.open("a", encoding="utf8") as target:
+        for row in rows:
+            print(json.dumps(row), file=target)
 
 
 def answers(result):
@@ -133,23 +162,26 @@ def test_git_ignores_the_key(name, ignored):
 @pytest.mark.parametrize("approach", ["rerank", "agent"])
 def test_the_placeholder_runs_until_the_review(pilot, tmp_path, approach):
     series = Series(approach, "placeholder")
-    runner = make_runner(tmp_path, agent_tools(pilot, Placeholder(), "placeholder"))
-    run.run_series(pilot, series, 2, runner, tmp_path)
-    file = tmp_path / "runs" / f"{series.label}.jsonl"
+    model = Placeholder()
+    execute(pilot, tmp_path, model, series, 2)
+    folder = tmp_path / "placeholder"
+    (file,) = (folder / "runs").glob("*.jsonl")
     rows = read_rows(file)
     assert [row["problem_id"] for row in rows] == ["math-001", "math-002"]
     idf = [hit.id for hit in pilot.search("math-001", top_k=10)]
     assert [s["id"] for s in rows[0]["suggestions"]] == idf
     assert all(s["reason"].startswith("Placeholder") for s in rows[0]["suggestions"])
     assert len(rows[0]["searches"]) == (approach == "agent")
-    waiting = runner.resume(rows[0]["run_id"])
-    assert (waiting.status, waiting.pending_tool) == ("awaiting_approval", "record_decisions")
-    # Neither command needs a model again: the file, then the store, hold the answers.
-    runner = make_runner(tmp_path, agent_tools(pilot, Scripted(), "placeholder"))
-    run.run_series(pilot, series, 2, runner, tmp_path)
+    reviews = Reviews(pilot, folder, "Ada", "analyst")
+    assert reviews.next_run() == rows[0]["run_id"]
+    assert rows[0]["review"] == "manual"
+    assert "Save the decisions" in reviews.page(rows[0])
+    # Neither command needs another reply.
+    model.chat = Scripted().chat
+    execute(pilot, tmp_path, model, series, 2)
     assert read_rows(file) == rows
     file.unlink()
-    run.run_series(pilot, series, 2, runner, tmp_path)
+    execute(pilot, tmp_path, model, series, 2)
     assert read_rows(file) == rows
 
 
@@ -296,28 +328,27 @@ def test_a_failed_call_requires_explicit_retry_from_the_last_checkpoint(pilot, t
     submit = {"submit": [suggestion("a")]}
     model = Scripted({"search": "Finset.sum"}, busy, TimeoutError("late"), submit)
     series = Series("agent", "m")
-    runner = make_runner(tmp_path, agent_tools(pilot, model, "m"))
     with pytest.raises(SystemExit, match="slow down"):
-        run.run_series(pilot, series, 1, runner, tmp_path)
+        execute(pilot, tmp_path, model, series, 1)
     with pytest.raises(SystemExit, match="slow down"):
-        run.run_series(pilot, series, 1, runner, tmp_path)
+        execute(pilot, tmp_path, model, series, 1)
     assert len(model.seen) == 2
     with pytest.raises(SystemExit, match="late"):
-        run.run_series(pilot, series, 1, runner, tmp_path, retry=True)
-    run.run_series(pilot, series, 1, runner, tmp_path, retry=True)
+        execute(pilot, tmp_path, model, series, 1, retry=True)
+    execute(pilot, tmp_path, model, series, 1, retry=True)
     assert [len(messages) for messages in model.seen] == [2, 4, 4, 4]
-    assert len(read_rows(tmp_path / "runs" / f"{series.label}.jsonl")) == 1
+    (file,) = (tmp_path / "runs").glob("*.jsonl")
+    assert len(read_rows(file)) == 1
 
 
 def test_a_wrong_key_stops_at_once_and_the_next_command_continues(pilot, tmp_path):
     refused = RuntimeError("Model endpoint returned HTTP 401: wrong key")
     model = Scripted({"search": "Finset.sum"}, refused, {"submit": [suggestion("a")]})
     series = Series("agent", "m")
-    runner = make_runner(tmp_path, agent_tools(pilot, model, "m"))
     with pytest.raises(SystemExit, match=r"math-001 stopped as uncertain: .*wrong key"):
-        run.run_series(pilot, series, 1, runner, tmp_path)
+        execute(pilot, tmp_path, model, series, 1)
     assert len(model.seen) == 2
-    run.run_series(pilot, series, 1, runner, tmp_path, retry=True)
+    execute(pilot, tmp_path, model, series, 1, retry=True)
     assert len(model.seen) == 3
 
 
@@ -345,8 +376,11 @@ def test_the_agent_learns_from_other_families_only(pilot, tmp_path):
     assert not any(example["theorem"].startswith(text) for example in examples for text in hidden)
     assert [d["decision"] for example in examples for d in example["decisions"]] == ["reject"] * 3
     learning = Series("agent-with-decisions", "m", tuple(rows))
-    result = start(pilot, tmp_path, Scripted({"submit": [suggestion("a")]}), series=learning)
-    assert json.loads(result.state["messages"][1]["content"])["reviewed_examples"] == examples
+    model = Scripted({"submit": [suggestion("a")]})
+    # The strict agent refuses the unseen id and asks for another reply.
+    with pytest.raises(IndexError, match="pop from empty list"):
+        start(pilot, tmp_path, model, series=learning)
+    assert json.loads(model.seen[0][1]["content"])["reviewed_examples"] == examples
     assert learning.version != Series("agent-with-decisions", "m", tuple(rows[:3])).version
 
 
@@ -397,11 +431,10 @@ def test_a_trial_leaves_the_held_out_theorems_alone(pilot, tmp_path):
     held = held_out(pilot)[0]
     two = replace(pilot, problems={key: pilot.problems[key] for key in (held, "math-001")})
     series = Series("rerank", "placeholder")
-    runner = make_runner(tmp_path, agent_tools(two, Placeholder(), "placeholder"))
-    file = tmp_path / "runs" / f"{series.label}.jsonl"
-    run.run_series(two, series, 1, runner, tmp_path)
+    execute(two, tmp_path, Placeholder(), series, 1)
+    (file,) = (tmp_path / "placeholder/runs").glob("*.jsonl")
     assert [row["problem_id"] for row in read_rows(file)] == ["math-001"]
-    run.run_series(two, series, None, runner, tmp_path)
+    execute(two, tmp_path, Placeholder(), series, None)
     assert [row["problem_id"] for row in read_rows(file)] == ["math-001", held]
 
 
@@ -436,8 +469,7 @@ def site(pilot, tmp_path):
         suggestion(next(iter(pilot.results)), "∀", "∀"),
     ]
     model = Scripted({"submit": rows}, {"submit": rows})
-    runner = make_runner(tmp_path, agent_tools(pilot, model, "m"))
-    run.run_series(pilot, Series("agent", "m"), 2, runner, tmp_path)
+    execute(pilot, tmp_path, model, Series("agent", "m"), 2)
     with make_server(Reviews(pilot, tmp_path, "Ada <i>", "analyst"), 0) as server:
         thread = Thread(target=server.serve_forever, args=(0.01,))
         thread.start()
@@ -465,7 +497,8 @@ FORM = {"decision-1": "reject", "note-1": NOTE, "decision-2": "accept"}
 
 def test_review(pilot, site):
     request, folder = site
-    first, second = (address(f"{Series('agent', 'm').label}:math-00{n}") for n in (1, 2))
+    (file,) = (folder / "runs").glob("*.jsonl")
+    first, second = (address(row["run_id"]) for row in read_rows(file))
     status, index = request("GET", "/")
     assert status == 200 and "0 of 2 runs reviewed" in index and "To review" in index
     status, page = request("GET", first)
@@ -489,7 +522,8 @@ def test_review(pilot, site):
     assert "1 of 2 runs reviewed" in request("GET", "/")[1]
 
     # A colleague who clones the repository has the records, but not the checkpoints.
-    (folder / "runs.sqlite3").unlink()
+    (folder / "operations.sqlite3").unlink()
+    Reviews(pilot, folder, "Ada <i>", "analyst")
     assert request("POST", first, FORM)[0] == 409
     assert request("POST", second, FORM)[0] == 303
     assert len(read_rows(folder / "decisions.jsonl")) == 4
@@ -498,7 +532,8 @@ def test_review(pilot, site):
 
 def test_review_refuses_other_sites(site):
     request, folder = site
-    run_address = address(f"{Series('agent', 'm').label}:math-001")
+    (file,) = (folder / "runs").glob("*.jsonl")
+    run_address = address(read_rows(file)[0]["run_id"])
     assert request("GET", "/", Host="evil.example")[0] == 403
     assert request("POST", run_address, FORM, Origin="http://evil.example")[0] == 403
     assert request("GET", "/run?id=unknown")[0] == 404
@@ -508,7 +543,7 @@ def test_review_refuses_other_sites(site):
 @pytest.fixture
 def command(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(run, "RESULTS", tmp_path)
-    monkeypatch.setattr(run, "settings", lambda: settings(tmp_path / ".env"))
+    monkeypatch.setattr(durable, "settings", lambda: settings(tmp_path / ".env"))
 
     def execute(*args):
         monkeypatch.setattr(sys, "argv", ["run", *args])
@@ -567,3 +602,146 @@ def test_run_with_a_model_named_in_the_file(command, tmp_path):
     (file,) = (tmp_path / "runs").iterdir()
     assert file.name.startswith("agent-team-model-9b-")
     assert "secret" not in printed + file.read_text(encoding="utf8")
+    with Journal(tmp_path / "operations.sqlite3").transaction() as db:
+        origins = json.loads(db.execute("select manifest from runs").fetchone()[0])["origins"]
+    assert origins["provider"] == origins["model"] == ".env"
+
+
+def test_plain_command_reuses_a_raw_reply(command, tmp_path, monkeypatch):
+    monkeypatch.setattr(durable, "summary", lambda pilot, folder: "")
+    model = Scripted({"submit": [suggestion("a")]})
+    monkeypatch.setattr(durable, "connect", lambda chosen, timeout: (model, "m"))
+    with (
+        patch.object(durable, "interpret", side_effect=KeyboardInterrupt),
+        pytest.raises(SystemExit) as stopped,
+    ):
+        command("agent", "--limit", "1")
+    assert stopped.value.code == 130
+    with Journal(tmp_path / "operations.sqlite3").transaction() as db:
+        raw, output = db.execute(
+            "select raw,output from operations where location='0/chat'"
+        ).fetchone()
+    assert json.loads(raw)["usage"]["prompt_tokens"] == 10
+    assert output is None
+    command("agent", "--limit", "1")
+    (file,) = (tmp_path / "runs").glob("*.jsonl")
+    rows = read_rows(file)
+    assert rows[0]["suggestions"][0]["id"] == "a"
+    file.unlink()
+    command("agent", "--limit", "1")
+    assert read_rows(file) == rows
+
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    shutil.copyfile(tmp_path / "operations.sqlite3", moved / "operations.sqlite3")
+    monkeypatch.setattr(run, "RESULTS", moved)
+    command("agent", "--limit", "1")
+    assert read_rows(moved / "runs" / file.name) == rows
+    assert len(model.seen) == 1
+
+
+def test_review_and_learning_use_the_journal(pilot, command, tmp_path):
+    command("rerank", "--limit", "3")
+    folder = tmp_path / "placeholder"
+    reviews = Reviews(pilot, folder, "Ada", "analyst")
+    family = pilot.problems["math-001"]["family_id"]
+    row = next(
+        r for r in reviews.runs().values() if pilot.problems[r["problem_id"]]["family_id"] != family
+    )
+    form = {f"decision-{n}": ["accept"] for n in range(1, 11)}
+    with pytest.raises(ValueError, match="Run mismatch"):
+        reviews.save({**row, "problem_id": "math-002"}, form)
+    reviews.save(row, form)
+    with pytest.raises(ValueError, match="Already reviewed"):
+        reviews.save(row, form)
+    with reviews.journal.transaction() as db:
+        assert db.execute("select count(*) from reviews").fetchone() == (1,)
+    path = folder / "decisions.jsonl"
+    decisions = read_rows(path)
+    assert len(decisions) == 10
+    path.unlink()
+    command("agent-with-decisions", "--limit", "1")
+    assert read_rows(path) == decisions
+    (file,) = (folder / "runs").glob("agent-with-decisions-*.jsonl")
+    series = Series("agent-with-decisions", "placeholder", tuple(decisions))
+    assert file.name.startswith(series.label + "-")
+    with reviews.journal.transaction() as db:
+        (raw,) = db.execute(
+            "select input from operations where run=? and location='0/chat'",
+            (read_rows(file)[0]["run_id"],),
+        ).fetchone()
+    prompt = json.loads(json.loads(raw)[0]["messages"][1]["content"])
+    assert prompt["reviewed_examples"] == reviewed_examples(pilot, "math-001", decisions)
+    assert len(prompt["reviewed_examples"]) == 1
+
+
+def test_published_runs_and_shared_decisions(pilot, command, tmp_path, monkeypatch):
+    source = RESULTS / "runs/rerank-gpt-6-luna-dd07163c.jsonl"
+    file = tmp_path / "runs" / source.name
+    file.parent.mkdir()
+    shutil.copyfile(source, file)
+    before = file.stat().st_mtime_ns
+    first, second, *_ = read_rows(file)
+    shared = decide(first["problem_id"], first["suggestions"][0]["id"])
+    shared["run_id"] = first["run_id"]
+    path = tmp_path / "decisions.jsonl"
+    append_rows(path, [shared])
+    reviews = Reviews(pilot, tmp_path, "Ada", "analyst")
+    assert reviews.runs()[second["run_id"]] == second
+    form = {f"decision-{n}": ["reject"] for n, _ in enumerate(second["suggestions"], 1)}
+    reviews.save(second, form)
+    assert shared in read_rows(path)
+    later = {**shared, "result_id": first["suggestions"][1]["id"]}
+    append_rows(path, [later])
+    assert later in saved_decisions(reviews.journal, tmp_path)
+    path.unlink()
+    model = Scripted({"submit": [suggestion("a")]})
+    monkeypatch.setattr(durable, "connect", lambda chosen, timeout: (model, "m"))
+    assert first["model"] in command("agent", "--limit", "1")
+    assert shared in read_rows(path) and later in read_rows(path)
+    assert len(read_rows(path)) == 2 + len(form)
+    assert first["run_id"] in reviews.runs()
+    assert len(reviews.runs()) == len(read_rows(source)) + 1
+    assert file.stat().st_mtime_ns == before
+    assert file.read_bytes() == source.read_bytes()
+
+
+def test_manifest_origins(command, tmp_path, monkeypatch):
+    monkeypatch.setattr(durable, "summary", lambda pilot, folder: "")
+    monkeypatch.setenv("AGENT_MODEL", "from-environment")
+    monkeypatch.setenv("MODEL_BASE_URL", "https://example.org/v1")
+    monkeypatch.setenv("MODEL_API_KEY", "secret")
+    model = Scripted(*[{"submit": [suggestion("a")]}] * 2)
+    monkeypatch.setattr(ModelAPI, "chat", model.chat)
+    command("agent", "--limit", "1")
+    command(
+        "agent",
+        "--limit",
+        "1",
+        "--model",
+        "from-environment",
+        "--review",
+        "manual",
+        "--repetition",
+        "1",
+        "--dispute",
+        "partial",
+    )
+    command("rerank", "--limit", "1", "--offline")
+    configurations = set()
+    with Journal(tmp_path / "operations.sqlite3").transaction() as db:
+        manifests = [row[0] for row in db.execute("select manifest from runs order by rowid")]
+    for manifest in manifests:
+        assert "secret" not in manifest and "example.org" not in manifest
+        data = json.loads(manifest)
+        assert data["settings"].keys() == data["origins"].keys()
+        assert set(data["origins"].values()) <= {"default", "environment", ".env", "cli"}
+    for file in (tmp_path / "runs").glob("*.jsonl"):
+        (row,) = read_rows(file)
+        configurations.add(row["configuration"])
+    assert len(configurations) == 2  # Their scores must not replace one another.
+    default, explicit, offline = [json.loads(item)["origins"] for item in manifests]
+    assert default["provider"] == explicit["provider"] == default["model"] == "environment"
+    assert explicit["model"] == offline["simulation"] == "cli"
+    for key in ("review", "repetition", "dispute"):
+        assert default[key] == "default" and explicit[key] == "cli"

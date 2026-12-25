@@ -354,6 +354,9 @@ class BenchmarkRunner:
                 if saved is not None:
                     output = self.codec.decode(saved)
                 elif not stored:
+                    if self.outputs and self.outputs.failed(key, identity):
+                        rows.append(EvaluationResult(case.case_id, "failed"))
+                        continue
                     raise ValueError(f"No saved output for {key}")
                 elif not stored.claimed:
                     raise RuntimeError(
@@ -363,6 +366,8 @@ class BenchmarkRunner:
                     try:
                         output = self.execute(configuration, case.input)
                     except Exception:
+                        if self.outputs:
+                            self.outputs.save_failure(key, identity)
                         row = EvaluationResult(case.case_id, "failed")
                         self.store.record_result(*key, self.codec.encode(asdict(row)))
                         rows.append(row)

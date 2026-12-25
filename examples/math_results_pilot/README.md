@@ -68,6 +68,10 @@ uv run python -m examples.math_results_pilot.run_benchmark \
 
 Offline mode fails on any cache miss. The replay should report zero embedding API calls. Compare the output's `ranked_id_sha256` values with the recorded values in `results/performance.json`.
 
+The benchmark saves rankings in `rankings.sqlite3` before scoring them. It uses the first available state folder from `--state-dir`, `AWARE_STATE_DIR` in the environment, `AWARE_STATE_DIR` in `.env` or `.aware`. It reuses rankings for the same configuration and repetition. Choose a new `--repetition` to run again.
+
+Use `--evaluate-only` to score saved rankings without a model or embedding cache.
+
 ### Regenerate embeddings locally
 
 The model weights are not committed. The local service requires Python 3.12+, because of the pinned NumPy release, and these optional packages:
@@ -98,7 +102,7 @@ In another terminal, generate a cold cache:
 
 ```console
 uv run python -m examples.math_results_pilot.run_benchmark \
-  --database /tmp/math-pilot-cold.sqlite3 \
+  --database /tmp/math-pilot-cold.sqlite3 --repetition cold \
   --output /tmp/math-pilot-cold.json
 ```
 
@@ -106,7 +110,7 @@ Then stop the server and verify that the same database works offline:
 
 ```console
 uv run python -m examples.math_results_pilot.run_benchmark \
-  --database /tmp/math-pilot-cold.sqlite3 --offline \
+  --database /tmp/math-pilot-cold.sqlite3 --repetition warm --offline \
   --output /tmp/math-pilot-warm.json
 ```
 

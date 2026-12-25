@@ -205,6 +205,7 @@ class Pipeline:
                 self.preparation.prepare_catalogue,
                 catalogue,
                 self.requirements.catalogue,
+                shared=lambda: catalogue,
             )
             if not isinstance(prepared_catalogue, PreparedCatalogueContext):
                 raise TypeError("prepare_catalogue must return PreparedCatalogueContext")
@@ -235,6 +236,7 @@ class Pipeline:
                     raw_queries,
                     prepared_catalogue,
                     self.requirements.batch_query,
+                    shared=lambda: (raw_queries, prepared_catalogue),
                 )
             )
             _validate_batch_contexts(raw_queries, query_ids, prepared_batch)
