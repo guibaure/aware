@@ -1,19 +1,40 @@
 """Authenticated, replayable commands for preinstalled workflows."""
 
+import argparse
 import base64
 import json
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
-from typing import Any
+from pathlib import Path
+from typing import Any, Protocol
 
 from aware.artifacts import ArtifactRef, Artifacts
 from aware.config import DEFAULTS, resolve
-from aware.execution import ExecutionManifest, Executor, Journal, Session, digest, encode
+from aware.execution import (
+    CHANGEABLE,
+    ExecutionManifest,
+    Executor,
+    Journal,
+    OperationResult,
+    Session,
+    digest,
+    encode,
+)
 
-Workflow = Callable[[Session, Any, Executor], Any]
 Payload = dict[str, Any]
+
+
+class Components(Executor, Protocol):
+    """Runs the default component, or another one that workers have registered."""
+
+    def using(self, component: str) -> Executor:
+        """Return the executor of a named, versioned component."""
+        ...
+
+
+Workflow = Callable[[Session, Any, Components], Any]
 
 
 def field(body: Payload, key: str) -> str:
@@ -54,7 +75,7 @@ class Control:
         self.artifacts = Artifacts(journal.path.parent / "artifacts")
 
     def status(self, db: sqlite3.Connection, key: str) -> Payload:
-        """Report heartbeat expiry as suspicion only."""
+        """Report heartbeat expiry as suspicion only, and why a paused run stopped."""
         row = db.execute(
             "select status,revision,state from controls join runs on id=run where run=?", (key,)
         ).fetchone()
@@ -62,15 +83,21 @@ class Control:
             raise KeyError(key)
         pending = db.execute(
             """with recursive tree(id) as (select ? union all
-          select child from links join tree on tree.id=parent)
+          select child from links join tree on tree.id=parent where result is null)
           select o.run,o.location,o.attempt,d.heartbeat from operations o
           left join deliveries d on d.attempt=o.attempt
           where o.run in (select id from tree) and o.output is null""",
             (key,),
         ).fetchall()
+        reason = db.execute(
+            "select kind from events where run=? and kind like 'paused:%' "
+            "order by revision desc limit 1",
+            (key,),
+        ).fetchone()
         return {
             "run": key,
             "status": row[0],
+            "reason": reason[0].removeprefix("paused:") if row[0] == "paused" else None,
             "revision": row[1],
             "output": json.loads(row[2]) if row[0] == "completed" else None,
             "pending": [
@@ -125,7 +152,7 @@ class Control:
                 if path == "/retry":
                     session.retry_pending = True
                 elif path == "/reconcile":
-                    session.accept_receipt(field(body, "location"), field(body, "attempt"))
+                    self.reconcile(db, session, status["pending"], body)
                 elif path != "/resume":
                     raise ValueError("Unknown command")
                 db.execute("update controls set status='running' where run=?", (key,))
@@ -140,7 +167,34 @@ class Control:
             submit(session)
         return response
 
-    def advance(self, session: Session, execute: Executor) -> None:
+    def reconcile(
+        self, db: sqlite3.Connection, session: Session, pending: list[Payload], body: Payload
+    ) -> None:
+        """Settle a pending operation of the run or of one of its descendants.
+
+        Without a "raw" reply, the coordinator must already hold the receipt. With one, the
+        client answers for the provider, or gives a decision, and must state its evidence.
+        """
+        owner = body.get("operation_run", session.key)
+        location, attempt = field(body, "location"), field(body, "attempt")
+        if (owner, location, attempt) not in {
+            (item["run"], item["location"], item["attempt"]) for item in pending
+        }:
+            raise ValueError("Unknown pending operation")
+        if owner != session.key:
+            (revision,) = db.execute("select revision from runs where id=?", (owner,)).fetchone()
+            session = self.journal.resume(owner, revision)
+        if "raw" not in body:
+            session.accept_receipt(location, attempt)
+            return
+        usage = body.get("usage", {})
+        if not isinstance(usage, dict):
+            raise ValueError("Invalid usage")
+        session.reconcile(
+            location, attempt, OperationResult(body["raw"], usage), field(body, "evidence")
+        )
+
+    def advance(self, session: Session, execute: Components) -> None:
         """Run registered application code outside request and storage transactions."""
         with self.journal.transaction() as db:
             manifest, inputs = db.execute(
@@ -181,3 +235,34 @@ class Control:
         ):
             raise PermissionError
         return {"data": base64.b64encode(self.artifacts.read(owner, ref)).decode()}
+
+
+def main() -> None:
+    """Change the audited limits or policies of a saved run, while nothing executes it."""
+    from aware.service import ownership
+
+    parser = argparse.ArgumentParser(prog="python -m aware.control", description=main.__doc__)
+    parser.add_argument("journal", type=Path, help="the operations.sqlite3 file")
+    parser.add_argument("run", help="identifier of the run")
+    parser.add_argument("--reason", required=True, help="why, for the run's history")
+    for name in CHANGEABLE:
+        parser.add_argument("--" + name.replace("_", "-"), default=argparse.SUPPRESS)
+    args = vars(parser.parse_args())
+    changes = {name: args[name] for name in CHANGEABLE if name in args}
+    if not args["journal"].is_file():
+        parser.error("no journal at this path")
+    try:
+        with ownership(args["journal"].parent):
+            journal = Journal(args["journal"])
+            with journal.transaction() as db:
+                row = db.execute("select revision from runs where id=?", (args["run"],)).fetchone()
+                if not row:
+                    raise ValueError("Unknown run")
+                journal.resume(args["run"], row[0]).configure(changes, reason=args["reason"])
+    except (ValueError, RuntimeError, PermissionError) as error:
+        parser.error(str(error))
+    print(f"{args['run']}: {', '.join(changes)} changed. Run the original command to continue.")
+
+
+if __name__ == "__main__":
+    main()

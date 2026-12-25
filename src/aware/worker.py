@@ -1,11 +1,14 @@
 """Run preinstalled components and deliver receipts over authenticated HTTP."""
 
 import json
+import time
 from collections.abc import Callable, Mapping
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from threading import Event, Thread
 from typing import Any
 from uuid import uuid4
+
+RECONNECT = (1, 2, 4, 8, 16)  # Seconds between two attempts to deliver a finished reply.
 
 
 def request(
@@ -79,6 +82,14 @@ def work(
         finally:
             stop.set()
             thread.join(2)
-        send("/result", {**lease, **result})
+        for delay in (*RECONNECT, None):
+            try:
+                send("/result", {**lease, **result})
+                break
+            except (HTTPException, OSError):
+                # The reply may have been paid for. Wait for the coordinator to restart.
+                if delay is None:
+                    raise
+                time.sleep(delay)
         if once:
             return

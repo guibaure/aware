@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from multiprocessing import get_context
 from pathlib import Path
@@ -17,7 +18,14 @@ from threading import Condition, Thread
 from typing import Any
 
 from aware.control import Control, Payload, Workflow, field, mutate
-from aware.execution import Journal, OperationContext, OperationResult, encode, record_receipt
+from aware.execution import (
+    Executor,
+    Journal,
+    OperationContext,
+    OperationResult,
+    encode,
+    record_receipt,
+)
 from aware.worker import work
 
 Authorise = Callable[[str, str], bool]
@@ -33,11 +41,21 @@ class Transport:
         self.journal = control.journal
         self.component = component
         self.condition = Condition()
-        self.pending: dict[str, Payload | None] = {}
+        self.pending: dict[str, Payload | RuntimeError | None] = {}
         self.stopping = False
 
     def __call__(self, op: OperationContext) -> OperationResult:
-        """Submit one attempt. A timeout never queues a replacement."""
+        """Submit one attempt to the default component."""
+        return self.submit(self.component, op)
+
+    def using(self, component: str) -> Executor:
+        """Return an executor for another component that workers have registered."""
+        if not component.strip():
+            raise ValueError("Missing component")
+        return partial(self.submit, component)
+
+    def submit(self, component: str, op: OperationContext) -> OperationResult:
+        """Queue one attempt and wait. A timeout never queues a replacement."""
         with self.condition:
             if self.stopping:
                 raise RuntimeError("Coordinator stopping")
@@ -50,15 +68,16 @@ class Transport:
                 revision = row[1] if row else 0
                 job = {
                     "attempt": op.attempt,
+                    "generation": op.generation,
                     "inputs": op.inputs,
-                    "component": self.component,
+                    "component": component,
                     "revision": revision,
                     "lease": secrets.token_urlsafe(32),
                     "run": op.run_id,
                 }
                 db.execute(
                     "insert into deliveries values(?,?,?,?,NULL,NULL,NULL)",
-                    (op.attempt, op.run_id, self.component, encode(job)),
+                    (op.attempt, op.run_id, component, encode(job)),
                 )
             self.pending[op.attempt] = None
             self.condition.notify_all()
@@ -70,6 +89,8 @@ class Transport:
                 reply = self.pending[op.attempt]
                 if reply is None:
                     raise TimeoutError("Worker timeout")
+                if isinstance(reply, RuntimeError):
+                    raise reply
                 if "error" in reply:
                     raise RuntimeError("Worker failed")
                 return OperationResult(reply["raw"], reply["usage"])
@@ -88,15 +109,28 @@ class Transport:
                 if reply is not None:
                     continue
                 row = db.execute(
-                    "select job,component from deliveries where attempt=? and worker is null",
+                    "select job,component,generation,exists("
+                    "select 1 from events where run=runs.id and kind='cancelled'"
+                    ") or exists("
+                    "select 1 from attempts a join operations o using(run,location) "
+                    "where a.id=deliveries.attempt and o.attempt<>a.id"
+                    ") from deliveries "
+                    "left join runs on runs.id=deliveries.owner "
+                    "where attempt=? and worker is null",
                     (attempt,),
                 ).fetchone()
                 if row and row[1] in components:
+                    job = dict(json.loads(row[0]))
+                    generation, superseded = row[2:]
+                    if superseded or (generation is not None and generation != job["generation"]):
+                        self.pending[attempt] = RuntimeError("Stale owner")
+                        self.condition.notify_all()
+                        continue
                     db.execute(
                         "update deliveries set worker=?,heartbeat=? where attempt=?",
                         (worker, time.time(), attempt),
                     )
-                    return dict(json.loads(row[0]))
+                    return job
             raise LookupError("No current job")
 
         with self.condition:

@@ -18,6 +18,7 @@ from aware import (
     settle,
 )
 from aware.config import resolve
+from aware.control import Control
 
 SPECS = tuple(DelegationSpec("task-v1", i, ("model",), BudgetGrant(2)) for i in range(2))
 
@@ -176,3 +177,25 @@ def test_a_child_uses_only_its_capabilities(tmp_path, granted):
     assert child.perform("allowed", {}, reply(1), int, model=granted == "model") == 1
     with pytest.raises(PermissionError, match="Missing capability"):
         child.perform("refused", {}, lambda op: pytest.fail(), int, model=granted != "model")
+
+
+def test_a_closed_child_has_no_pending_operation(tmp_path):
+    journal, _, parent = start(tmp_path)
+
+    def lose(op):
+        raise TimeoutError
+
+    def run(child):
+        with pytest.raises(TimeoutError):
+            child.perform("ask", {}, lose, str, model=True)
+        if child.settings["context"] == 0:
+            raise ChildFailedError("lost")
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        schedule(parent, "g", SPECS, run)
+    with journal.transaction() as db:
+        db.execute("insert into controls values('p','{}','interrupted')")
+        pending = Control(journal, {}, 5).status(db, "p")["pending"]
+    # Only the child that is still open can be reconciled.
+    assert [item["run"] for item in pending] == [delegate(parent, "g", SPECS)[1]]
