@@ -1,6 +1,6 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from threading import Barrier
 from unittest.mock import Mock
 
@@ -854,3 +854,23 @@ def test_a_withdrawal_survives_an_interruption(strict, monkeypatch):
     resumed = strict.open("p", CALM)
     second = decide(resumed, "next", "policy", lambda _: (STOP,))
     assert decision_history(resumed) == (first, second)
+
+
+def test_a_repetition_takes_inputs_but_no_reply_of_a_model(journal, tmp_path):
+    files, run = Artifacts(tmp_path / "files"), journal.open("p", MANIFEST)
+    (key,) = delegate(run, "g", (CHILD,))
+    child = child_session(run, key)
+    given, drawn = files.put(key, b"extract"), files.put(key, b"drawing")
+    child.perform("read", {}, lambda op: OperationResult(asdict(given), {}), dict)
+    child.perform("draw", {}, lambda op: OperationResult(asdict(drawn), {}), dict, model=True)
+    finish(child, "answer")
+    run.complete("done")
+    linked = journal.fork("p", "linked", MANIFEST, reason="review")
+    repeat = run.rerun("repeat")
+    for new in linked, repeat:
+        assert files.read(new.key, files.adopt(new, given)) == b"extract"
+    assert files.read("linked", files.adopt(linked, drawn)) == b"drawing"
+    with pytest.raises(PermissionError, match="repetition"):
+        files.adopt(repeat, drawn)
+    with pytest.raises(PermissionError, match="belong"):
+        files.adopt(repeat, files.put("other", b"private"))

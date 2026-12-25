@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -61,23 +62,25 @@ class Artifacts:
     ) -> ArtifactRef:
         """Give a run its own copy of an artifact of the run that it replaces.
 
-        A rerun is an independent repetition: let it adopt inputs, never the reply of a model.
+        A rerun is an independent repetition. It adopts inputs, but no artifact that the reply of
+        a model refers to.
 
         Args:
             run: A rerun, or a run created by `Journal.fork`.
-            ref: The artifact of the replaced run.
+            ref: The artifact of the replaced run or of one of its descendants.
             depends: What the content depends on: "definition", "objective", "input" for the
                 input of a client, or names of settings. They must not have changed. Omit it
                 only if nothing has, as for a rerun.
 
         Raises:
-            PermissionError: If `run` doesn't replace the owner of the artifact.
+            PermissionError: If `run` replaces neither the owner of the artifact nor one of its
+                ancestors, or if a rerun would share the reply of a model.
             ValueError: If a dependency has changed or is unknown.
         """
         copy = ArtifactRef(run.key, ref.sha256, ref.size)
         fields = (copy.owner, copy.sha256, copy.size)
         with run.journal.transaction() as db:
-            require_same_inputs(db, run.key, ref.owner, depends)
+            require_same_inputs(db, run.key, self._replaced(db, run.key, ref), depends)
             adopted = db.execute(
                 "select 1 from artifacts where owner=? and sha=? and size=?", fields
             ).fetchone()
@@ -89,3 +92,25 @@ class Artifacts:
             self.put(run.key, data)
             db.execute("insert or ignore into artifacts values(?,?,?)", fields)
         return copy
+
+    @staticmethod
+    def _replaced(db: sqlite3.Connection, run: str, ref: ArtifactRef) -> str:
+        """Find the run that `run` replaces among the owner of an artifact and its ancestors."""
+        row = db.execute(
+            "with recursive up(id) as ("
+            "select ? union select parent from links join up on child=id) "
+            "select id,reason from up join lineage on predecessor=id where run=?",
+            (ref.owner, run),
+        ).fetchone()
+        if not row:
+            raise PermissionError("The artifact doesn't belong to the replaced run")
+        if (
+            row[1] is None
+            and db.execute(
+                "select 1 from operations where run=? and json_extract(input,'$[1]')=1 "
+                "and instr(raw,?)",
+                (ref.owner, ref.sha256),
+            ).fetchone()
+        ):
+            raise PermissionError("An independent repetition can't share the reply of a model")
+        return str(row[0])
