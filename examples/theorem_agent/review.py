@@ -52,26 +52,22 @@ def saved_decisions(journal: Journal, folder: Path) -> list[Row]:
     path = folder / "decisions.jsonl"
     with journal.transaction() as db:
         db.execute("create table if not exists reviews(run text primary key,rows text)")
-        shared: dict[str, list[Row]] = {}
+        reviews = {
+            key: {row["result_id"]: row for row in json.loads(items)}
+            for key, items in db.execute("select run,rows from reviews")
+        }
         existing = read_rows(path)
+        shared = {row["run_id"] for row in existing}
         for row in existing:
-            shared.setdefault(row["run_id"], []).append(row)
+            reviews.setdefault(row["run_id"], {}).setdefault(row["result_id"], row)
         db.executemany(
-            "insert or ignore into reviews values(?,?)",
-            ((key, encode(items)) for key, items in shared.items()),
+            "insert or replace into reviews values(?,?)",
+            ((key, encode(list(reviews[key].values()))) for key in shared),
         )
-        stored = db.execute("select run,rows from reviews order by run").fetchall()
-        if not stored:
+        if not reviews:
             return []
-        keys = set(shared).union(run_rows(journal, folder))
-        rows: list[Row] = []
-        for key, items in stored:
-            if key not in keys:
-                continue
-            decisions = {row["result_id"]: row for row in json.loads(items)}
-            for row in shared.get(key, ()):
-                decisions.setdefault(row["result_id"], row)
-            rows.extend(decisions.values())
+        keys = shared.union(run_rows(journal, folder))
+        rows = [row for key in sorted(reviews.keys() & keys) for row in reviews[key].values()]
         if rows != existing:
             temp = path.with_suffix(".tmp")
             temp.write_text("".join(encode(row) + "\n" for row in rows), encoding="utf8")

@@ -606,7 +606,13 @@ def run(
                     "model": name,
                     "version": version,
                     "configuration": digest(
-                        [definition, {k: v for k, v in options.items() if k != "repetition"}]
+                        [
+                            definition,
+                            *(
+                                {k: v for k, v in part.items() if k != "repetition"}
+                                for part in (options, origins)
+                            ),
+                        ]
                     ),
                     "repetition": repetition,
                     "accounting": session.usage(),

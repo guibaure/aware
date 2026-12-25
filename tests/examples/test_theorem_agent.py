@@ -34,7 +34,7 @@ from examples.theorem_agent.agent import (
 )
 from examples.theorem_agent.evaluate import ENOUGH, HELD_OUT, held_out, report, summary
 from examples.theorem_agent.model import SETTINGS, Placeholder, connect, settings
-from examples.theorem_agent.review import Reviews, address, make_server
+from examples.theorem_agent.review import Reviews, address, make_server, saved_decisions
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
@@ -689,12 +689,15 @@ def test_published_runs_and_shared_decisions(pilot, command, tmp_path, monkeypat
     form = {f"decision-{n}": ["reject"] for n, _ in enumerate(second["suggestions"], 1)}
     reviews.save(second, form)
     assert shared in read_rows(path)
+    later = {**shared, "result_id": first["suggestions"][1]["id"]}
+    append_rows(path, [later])
+    assert later in saved_decisions(reviews.journal, tmp_path)
     path.unlink()
     model = Scripted({"submit": [suggestion("a")]})
     monkeypatch.setattr(durable, "connect", lambda chosen, timeout: (model, "m"))
     assert first["model"] in command("agent", "--limit", "1")
-    assert shared in read_rows(path)
-    assert len(read_rows(path)) == 1 + len(form)
+    assert shared in read_rows(path) and later in read_rows(path)
+    assert len(read_rows(path)) == 2 + len(form)
     assert first["run_id"] in reviews.runs()
     assert len(reviews.runs()) == len(read_rows(source)) + 1
     assert file.stat().st_mtime_ns == before
@@ -713,7 +716,7 @@ def test_manifest_origins(command, tmp_path, monkeypatch):
         "--limit",
         "1",
         "--model",
-        "m",
+        "from-environment",
         "--review",
         "manual",
         "--repetition",
@@ -722,6 +725,7 @@ def test_manifest_origins(command, tmp_path, monkeypatch):
         "partial",
     )
     command("rerank", "--limit", "1", "--offline")
+    configurations = set()
     with Journal(tmp_path / "operations.sqlite3").transaction() as db:
         manifests = [row[0] for row in db.execute("select manifest from runs order by rowid")]
     for manifest in manifests:
@@ -729,6 +733,10 @@ def test_manifest_origins(command, tmp_path, monkeypatch):
         data = json.loads(manifest)
         assert data["settings"].keys() == data["origins"].keys()
         assert set(data["origins"].values()) <= {"default", "environment", ".env", "cli"}
+    for file in (tmp_path / "runs").glob("*.jsonl"):
+        (row,) = read_rows(file)
+        configurations.add(row["configuration"])
+    assert len(configurations) == 2  # Their scores must not replace one another.
     default, explicit, offline = [json.loads(item)["origins"] for item in manifests]
     assert default["provider"] == explicit["provider"] == default["model"] == "environment"
     assert explicit["model"] == offline["simulation"] == "cli"
