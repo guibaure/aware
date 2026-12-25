@@ -252,14 +252,14 @@ def test_an_idle_worker_stays_available(tmp_path, monkeypatch):
         coordinator(None, 5, 1, WORKER, journal=run.journal) as transport,
     ):
         port = transport.address[1]
-        worker = pool.submit(aware.worker.work, port, WORKER, None, registry=components)
+        worker = pool.submit(aware.worker.work, port, WORKER, None, once=True, registry=components)
         for _ in range(200):
             if len(polls) > 12 or worker.done():
                 break
             sleep(0.05)
         assert not worker.done()  # It has waited for more than two client timeouts.
         assert run.perform("ask", {"x": 2}, transport.using("double-v1"), int) == 4
-    assert worker.result() is None
+        assert worker.result(timeout=2) is None
 
 
 def test_an_idle_worker_survives_a_restart_of_the_coordinator(tmp_path, monkeypatch):
@@ -270,7 +270,9 @@ def test_an_idle_worker_survives_a_restart_of_the_coordinator(tmp_path, monkeypa
         address = unused.getsockname()
     components = {"double-v1": lambda x: x * 2}
     with ThreadPoolExecutor(1) as pool:
-        worker = pool.submit(aware.worker.work, address[1], WORKER, None, registry=components)
+        worker = pool.submit(
+            aware.worker.work, address[1], WORKER, None, once=True, registry=components
+        )
         sleep(0.5)
         assert not worker.done()
         with coordinator(None, 5, 1, WORKER, address, journal=run.journal) as transport:
@@ -335,7 +337,7 @@ def test_a_lost_assignment_is_not_replayed_once_stale(tmp_path, event):
     spec = ExecutionManifest("demo", *resolve({}, {}, None))
     run = journal.open("job", spec)
     lost = {"request_id": "take", "worker": "one"}
-    timeout = 0.5 if event == "timeout" else 5
+    timeout = 1 if event == "timeout" else 5
     with ThreadPoolExecutor(1) as pool:
         with coordinator(None, timeout, 1, WORKER, journal=journal) as transport:
             waiting = pool.submit(run.perform, "ask", {}, transport, str)
