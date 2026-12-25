@@ -207,7 +207,16 @@ def _grant(manifest: str) -> str:
 
 
 def child_session(parent: Session, key: str) -> Session:
-    """Open only a direct child with its recorded context."""
+    """Open only a direct child with its recorded context.
+
+    Raises:
+        PermissionError: If the run isn't a direct child.
+        StaleDecisionError: If a constraint of the parent now refuses the decision that created
+            the group, and no child of the group has started.
+        RuntimeError: If the parent session is stale.
+    """
+    from aware.decisions import recheck
+
     with parent.journal.transaction() as db:
         row = db.execute(
             "select manifest from links join runs on child=id where parent=? and child=?",
@@ -219,6 +228,7 @@ def child_session(parent: Session, key: str) -> Session:
             "select 1 from runs where id=? and generation=?", (parent.key, parent.generation)
         ).fetchone():
             raise RuntimeError("Stale owner")
+        recheck(parent, key)
         return parent.journal.open(key, ExecutionManifest.decode(row[0]))
 
 
@@ -373,7 +383,13 @@ def schedule(
     A `ChildFailedError` closes its child as failed. Any other exception, including an output
     that breaks its contract, interrupts the group, and the next call continues with the
     unfinished children.
+
+    Raises:
+        StaleDecisionError: If a constraint of the parent now refuses the decision that created
+            the group, and no child of the group has started.
     """
+    from aware.decisions import recheck
+
     for spec in specs:
         _validator(spec.output_contract, contracts)  # Before the children spend anything.
     keys = delegate(parent, group, specs)
@@ -396,6 +412,7 @@ def schedule(
                 "select 1 from events where run in (?,?) and kind='cancelled'", (parent.key, key)
             ).fetchone():
                 raise RuntimeError("Run cancelled")
+            recheck(parent, key)
             generation, revision = db.execute(
                 "update runs set generation=generation+1 where id=? returning generation,revision",
                 (key,),

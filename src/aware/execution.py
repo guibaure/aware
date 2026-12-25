@@ -88,6 +88,10 @@ class UncertainOperationError(RuntimeError):
     """A call was sent, and nobody knows its outcome. Reconcile it, or authorise another."""
 
 
+class StaleDecisionError(RuntimeError):
+    """The context no longer allows the work that a decision reserved. Decide again."""
+
+
 class _OperationChangedError(RuntimeError):
     """Another caller advanced the operation just before a new attempt."""
 
@@ -832,6 +836,7 @@ class Session:
 
         Raises:
             OperationPendingError: If the executor deferred the reply and it hasn't arrived.
+            StaleDecisionError: If a constraint of the objective now refuses a decided operation.
             RuntimeError: If the outcome is unknown, a budget is used, or the session is stale.
         """
         payload = encode([inputs, model])
@@ -929,12 +934,14 @@ class Session:
                 raise RuntimeError("Step limit")
             # A call replaces the reservation that a decision made for it.
             reserved = db.execute(
-                "delete from operations where run=? and location=? and attempt is null "
-                "returning input",
-                pair,
+                "select input from operations where run=? and location=? and attempt is null", pair
             ).fetchone()
-            if reserved and reserved[0] != payload:
-                raise ValueError("Operation input changed")
+            if reserved:
+                if reserved[0] != payload:
+                    raise ValueError("Operation input changed")
+                from aware.decisions import recheck
+
+                recheck(self, location)
             if model:
                 limit = self.settings["max_model_calls"]
                 if not reserved and sum(budget(db, self.key)) >= limit:

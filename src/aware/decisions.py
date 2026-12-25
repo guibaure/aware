@@ -1,12 +1,13 @@
 """Choose the next action of a run, and save the choice with what it reserves."""
 
 import json
+import sqlite3
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
-from aware.agents import DelegationSpec, calls, prepare, reserve
-from aware.execution import Session, encode
+from aware.agents import BudgetGrant, DelegationSpec, calls, prepare, reserve
+from aware.execution import ExecutionManifest, Session, StaleDecisionError, encode
 from aware.objectives import DecisionContext, DecisionRecord, ObjectiveSpec
 
 
@@ -70,8 +71,12 @@ def decide(session: Session, location: str, policy: str, propose: Policy) -> Dec
     The first proposal wins a tie.
 
     The decision, its reservation and its intent are saved in one transaction. If the context
-    changed after `propose` read it, nothing is saved and `propose` receives the new context. A
-    decision that is already saved is returned, unless it waits and the context has changed.
+    changed after `propose` read it, nothing is saved and `propose` receives the new context.
+
+    A decision that is already saved is returned, except in two cases: it waits and the context
+    has changed, or a constraint now refuses its work and none of it has started. That work is
+    then withdrawn. An operation leaves its location free, and children are cancelled, so a new
+    group needs another name.
 
     Args:
         session: The run that decides.
@@ -98,7 +103,12 @@ def decide(session: Session, location: str, policy: str, propose: Policy) -> Dec
         if saved:
             if saved[-1].policy != policy:
                 raise ValueError("Decision policy changed")
-            if not saved[-1].waiting or saved[-1].context.same(context):
+            if saved[-1].waiting:
+                if saved[-1].context.same(context):
+                    return saved[-1]
+            elif _withdraw(session, saved[-1], len(saved) - 1):
+                context = session.context()
+            else:
                 return saved[-1]
         actions = propose(context)
         if len({action.name for action in actions}) != len(actions):
@@ -199,6 +209,110 @@ def _refusal(session: Session, context: DecisionContext, action: Action) -> str 
         if session.journal.rules[name](context, action) is not True:
             return name
     return None
+
+
+def recheck(session: Session, reserved: str) -> None:
+    """Refuse to start decided work that a constraint no longer allows.
+
+    Args:
+        session: The run that decided.
+        reserved: The location of the operation, or one of the child runs, that is about to start.
+
+    Raises:
+        StaleDecisionError: If the observations or the calls left now break a constraint.
+    """
+    with session.journal.transaction() as db:
+        rows = db.execute(
+            "select location from decisions where run=? and exists "
+            "(select 1 from json_each(data,'$.reserved') where value=?) order by rowid",
+            (session.key, reserved),
+        ).fetchall()
+        for (location,) in rows[-1:]:
+            record = _saved(session, location)[-1]
+            if rule := _broken(session, record):
+                raise StaleDecisionError(f"{location}: {rule} now refuses {record.action}")
+
+
+def _broken(session: Session, record: DecisionRecord) -> str | None:
+    """Name the constraint that now refuses a decision whose work hasn't started."""
+    with session.journal.transaction() as db:
+        current = session.context()
+        work = _unstarted(db, session, record.reserved)
+        if work is None:
+            return None
+        cost = int(work.model) if isinstance(work, Intent) else calls(work.specs)
+        # The decision was taken before its own reservation.
+        context = replace(
+            current, objective=record.context.objective, reserved=current.reserved - cost
+        )
+        action = Action(record.action, record.reason, record.evidence, work)
+        context.objective.require(session.journal.rules)
+        return next(
+            (
+                name
+                for name in context.objective.constraints
+                if session.journal.rules[name](context, action) is not True
+            ),
+            None,
+        )
+
+
+def _unstarted(
+    db: sqlite3.Connection, session: Session, reserved: tuple[str, ...]
+) -> Intent | Group | None:
+    """Read back the work of a decision, or None if there is none or if it has started."""
+    for name in reserved[:1]:
+        operation = db.execute(
+            "select input from operations where run=? and location=? and attempt is null",
+            (session.key, name),
+        ).fetchone()
+        if operation:
+            return Intent(name, *json.loads(operation[0]))
+        rows = db.execute(
+            "select name,grant_calls,manifest,generation,result from links join runs on child=id "
+            "where parent=? and name=(select name from links where parent=? and child=?) "
+            "order by position",
+            (session.key, session.key, name),
+        ).fetchall()
+        if rows and not any(row[3] or row[4] for row in rows):
+            return Group(rows[0][0], tuple(_spec(row[1], row[2]) for row in rows))
+    return None
+
+
+def _spec(grant: int, manifest: str) -> DelegationSpec:
+    child = ExecutionManifest.decode(manifest)
+    return DelegationSpec(
+        child.definition,
+        child.settings["context"],
+        tuple(child.settings["capabilities"]),
+        BudgetGrant(grant),
+        child.objective,
+        child.settings["output_contract"],
+    )
+
+
+def _withdraw(session: Session, record: DecisionRecord, occurrence: int) -> bool:
+    """Release the work of a decision if a constraint now refuses it. The decision is kept."""
+    kind = f"withdrawn:{occurrence}"
+    with session.journal.transaction() as db:
+        if db.execute(
+            "select 1 from events where run=? and location=? and kind=?",
+            (session.key, record.location, kind),
+        ).fetchone():
+            return True  # The process stopped before the next decision.
+        if not _broken(session, record):
+            return False
+        with session.change(record.location, kind):
+            for name in record.reserved:
+                if not db.execute(
+                    "delete from operations where run=? and location=? and attempt is null",
+                    (session.key, name),
+                ).rowcount:
+                    (revision,) = db.execute(
+                        "select revision from runs where id=?", (name,)
+                    ).fetchone()
+                    session.journal.resume(name, revision).cancel()
+    return True
 
 
 def _steps(session: Session) -> int:

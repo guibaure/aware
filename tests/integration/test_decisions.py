@@ -22,6 +22,7 @@ from aware import (
     OperationResult,
     PendingOperation,
     ResolutionResult,
+    StaleDecisionError,
     Step,
     Subworkflow,
     WorkflowDefinition,
@@ -35,6 +36,7 @@ from aware import (
     fail,
     finish,
     join,
+    schedule,
     settle,
 )
 from aware.config import DEFAULTS
@@ -770,3 +772,85 @@ def test_an_answer_is_not_recorded_without_the_rules(journal, tmp_path):
     bare = Journal(tmp_path / "runs").resume("p", 0)
     with pytest.raises(ValueError):
         bare.record("answer", "yes")
+
+
+CALM = replace(MANIFEST, objective=replace(OBJECTIVE, constraints=("calm",)))
+WORK = [Intent("ask", {"q": 1}, model=True), Intent("ask", {}), Group("g", (CHILD, CHILD))]
+
+
+def calm(context, action):
+    """Allow work with one spare call, as long as nobody objects."""
+    room = context.left >= (2 if isinstance(action.reserves, Group) else 1)
+    return not action.reserves or (room and not context.observations)
+
+
+@pytest.fixture
+def strict(tmp_path):
+    return Journal(tmp_path / "strict", {**RULES, "calm": calm})
+
+
+def carry_out(session, work, execute):
+    """Start the work that a decision reserved."""
+    if isinstance(work, Intent):
+        return session.perform(work.location, work.inputs, execute, str, model=work.model)
+    return schedule(session, work.name, work.specs, lambda child: execute(None).raw)
+
+
+@pytest.mark.parametrize("work", WORK)
+def test_decided_work_does_not_start_once_a_constraint_refuses_it(strict, work):
+    session = strict.open("p", CALM)
+    act = Action("act", "calm so far", reserves=work)
+    first = decide(session, "next", "policy", lambda _: (act,))
+    reserved = session.context().reserved
+    observe(session)
+    for _ in range(2):  # The refusal leaves the reservation until the run decides again.
+        with pytest.raises(StaleDecisionError, match="next: calm now refuses act"):
+            carry_out(session, work, pytest.fail)
+    if isinstance(work, Group):
+        with pytest.raises(StaleDecisionError):
+            child_session(session, first.reserved[0])
+    assert session.context().reserved == reserved
+
+    second = decide(session, "next", "policy", lambda _: (act, STOP))
+    assert (second.action, second.refused) == ("stop", {"act": "calm"})
+    assert decision_history(session) == (first, second)
+    assert decide(session, "next", "policy", pytest.fail) == second
+    assert (session.context().used, session.context().reserved) == (0, 0)
+    if isinstance(work, Group):
+        assert {child.status for child in join(session, "g").children} == {"cancelled"}
+    session.complete("done")
+
+
+@pytest.mark.parametrize("work", WORK)
+def test_decided_work_starts_if_the_constraints_still_allow_it(strict, work):
+    # Its own reservation leaves too few calls for the constraint, which must not count it.
+    calls = {"max_model_calls": 5 if isinstance(work, Group) else 1}
+    session = strict.open("p", replace(CALM, settings={**DEFAULTS, **calls}))
+    decide(session, "next", "policy", lambda _: (Action("act", "calm", reserves=work),))
+    assert carry_out(session, work, lambda op: OperationResult("done", {}))
+
+
+def test_a_group_that_started_is_not_refused_half_way(strict):
+    session = strict.open("p", CALM)
+    group = Group("g", (CHILD, CHILD))
+    first = decide(session, "next", "policy", lambda _: (Action("act", "calm", reserves=group),))
+    observe_child = child_session(session, first.reserved[0])
+    observe(observe_child)
+    finish(observe_child, "answer")
+    assert session.observations()
+    assert decide(session, "next", "policy", pytest.fail) == first
+    finish(child_session(session, first.reserved[1]), "answer")
+    assert len(join(session, "g").children) == 2
+
+
+def test_a_withdrawal_survives_an_interruption(strict, monkeypatch):
+    session = strict.open("p", CALM)
+    act = Action("act", "calm so far", reserves=WORK[0])
+    first = decide(session, "next", "policy", lambda _: (act,))
+    observe(session)
+    with pytest.raises(KeyboardInterrupt):
+        decide(session, "next", "policy", Mock(side_effect=KeyboardInterrupt))
+    assert session.context().reserved == 0
+    resumed = strict.open("p", CALM)
+    second = decide(resumed, "next", "policy", lambda _: (STOP,))
+    assert decision_history(resumed) == (first, second)
