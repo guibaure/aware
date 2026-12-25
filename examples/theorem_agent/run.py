@@ -104,7 +104,11 @@ def main() -> None:
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--review", choices=("off", "manual"), default="manual")
     parser.add_argument("--repetition", default="1")
-    parser.add_argument("--retry-uncertain", action="store_true")
+    parser.add_argument(
+        "--retry-uncertain",
+        action="store_true",
+        help="repeat a call that was lost or gave an invalid reply",
+    )
     args = parser.parse_args()
     if unknown := set(args.approaches) - set(APPROACHES):
         parser.error(f"unknown approach {', '.join(sorted(unknown))}; choose among {names}")

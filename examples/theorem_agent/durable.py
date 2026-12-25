@@ -37,6 +37,17 @@ def exact_messages(messages: Any) -> Any:
     return rendered
 
 
+def content(raw: Any) -> str:
+    """Read a chat reply. A malformed one is refused, so that a retry can replace it."""
+    try:
+        text = raw["choices"][0]["message"].get("content")
+    except (AttributeError, IndexError, KeyError, TypeError) as error:
+        raise ValueError("Malformed chat reply") from error
+    if not isinstance(text, str | None):
+        raise ValueError("Malformed chat reply")
+    return text or ""
+
+
 def single(
     pilot: Pilot, problem: str, series: Series, session: Session, executor: Executor
 ) -> State:
@@ -50,7 +61,12 @@ def single(
                 "messages": exact_messages(messages),
                 "max_completion_tokens": session.settings["max_completion_tokens"],
             }
-            return session.perform(f"{step}/chat", job, executor, lambda raw: raw, model=True)
+
+            def readable(raw: Any) -> Any:
+                content(raw)
+                return raw
+
+            return session.perform(f"{step}/chat", job, executor, readable, model=True)
 
     tools = agent_tools(pilot, Recorded(), series.model)
     while state["suggestions"] is None:
@@ -107,7 +123,10 @@ def role(
         return child.perform(name, child.settings["context"], execute, validate, model=model)
 
     result = schedule(parent, name, (spec,), invoke)
-    return result.children[0].output
+    (child,) = result.children
+    if child.status != "completed":
+        raise RuntimeError(f"{name} {child.status}: {child.diagnostic}")
+    return child.output
 
 
 def team(pilot: Pilot, problem: str, session: Session, executor: Executor) -> State:
@@ -150,7 +169,7 @@ def team(pilot: Pilot, problem: str, session: Session, executor: Executor) -> St
             name,
             job,
             executor,
-            lambda raw: validate(json.loads(raw["choices"][0]["message"]["content"])),
+            lambda raw: validate(json.loads(content(raw))),
             model=True,
         )
 
@@ -183,6 +202,8 @@ def team(pilot: Pilot, problem: str, session: Session, executor: Executor) -> St
     )
 
     def rank(raw: Any) -> State:
+        content(raw)
+
         class Replay:
             def chat(self, model: str, messages: Any, **options: object) -> Any:
                 return raw
@@ -284,7 +305,7 @@ def team(pilot: Pilot, problem: str, session: Session, executor: Executor) -> St
                     f"arbiter-{turn}",
                     job,
                     executor,
-                    lambda raw: raw["choices"][0]["message"]["content"],
+                    content,
                     model=True,
                 )
             )
@@ -371,11 +392,21 @@ def run(
                     continue
                 session = journal.open(key, manifest)
                 session.retry_pending = retry
-                state = (
-                    team(pilot, problem, session, execute)
-                    if approach == "team"
-                    else single(pilot, problem, series, session, execute)
-                )
+                try:
+                    state = (
+                        team(pilot, problem, session, execute)
+                        if approach == "team"
+                        else single(pilot, problem, series, session, execute)
+                    )
+                except (RuntimeError, ValueError, KeyError, OSError) as error:
+                    raise SystemExit(
+                        f"{key} stopped: {type(error).__name__}: {error}\n"
+                        "The saved work is kept. The same command continues it.\n"
+                        "Add --retry-uncertain to repeat a call that was lost or gave an invalid "
+                        "reply. A provider may bill both.\n"
+                        "To raise a limit, run: python -m aware.control "
+                        f"{root / 'operations.sqlite3'} {key} --reason '...' --max-..."
+                    ) from error
                 row: State = {
                     "run_id": key,
                     "problem_id": problem,
