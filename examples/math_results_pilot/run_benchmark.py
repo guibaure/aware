@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from aware.config import resolve
 from aware.evaluation import ranking_metrics, score_saved_ranking
 from aware.execution import digest, encode
 from aware.matching.catalogue import SQLiteCatalogue
@@ -53,37 +54,32 @@ def main() -> None:
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--offline", action="store_true")
-    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--state-dir")
     parser.add_argument("--repetition", default="1")
     parser.add_argument("--evaluate-only", action="store_true")
     parser.add_argument("--cache-sha256", default=CACHE_SHA256)
     args = parser.parse_args()
-    if args.evaluate_only and not args.state_dir:
-        parser.error("--evaluate-only requires --state-dir")
     if not args.repetition.strip():
         parser.error("Empty repetition")
     pilot = load_pilot(args.data)
     configuration = digest([MODEL_ID, MODEL_REVISION, args.endpoint, "hybrid-v1"])
     identity = digest([pilot.manifest, configuration])
     key = ("math-results-pilot-v1", configuration, args.repetition)
-    archive = None
-    saved = None
-    if args.state_dir:
-        path = args.state_dir / "rankings.sqlite3"
-        if args.evaluate_only and not path.exists():
-            parser.error("Missing ranking archive")
-        archive = SQLiteBenchmarkStore(path).outputs
-        if archive is None:
-            parser.error("Incompatible ranking archive")
-        saved = archive.load(key, identity)
+    options, _ = resolve({"state_dir": args.state_dir} if args.state_dir is not None else {})
+    path = Path(options["state_dir"]) / "rankings.sqlite3"
+    if args.evaluate_only and not path.exists():
+        parser.error("Missing ranking archive")
+    archive = SQLiteBenchmarkStore(path).outputs
+    if archive is None:
+        parser.error("Incompatible ranking archive")
+    saved = archive.load(key, identity)
     if saved is not None:
         snapshot = json.loads(saved)
     elif args.evaluate_only:
         parser.error("No rankings for this configuration and repetition")
     else:
         snapshot = execute(parser, args, pilot)
-        if archive:
-            archive.save(key, identity, encode(snapshot))
+        archive.save(key, identity, encode(snapshot))
     stage_rankings = snapshot["rankings"]
     report = snapshot["report"]
     report["configuration"] = configuration
@@ -96,17 +92,16 @@ def main() -> None:
     cutoffs = (1, 10, 50)
     recalls = {}
     for stage, rankings in stage_rankings.items():
-        if archive:
-            for case, ids in rankings.items():
-                score_saved_ranking(
-                    archive,
-                    ("math:" + args.repetition, configuration + ":" + stage, case),
-                    identity,
-                    ids,
-                    references.get(case),
-                    evaluator="ranking-v1",
-                    cutoffs=cutoffs,
-                )
+        for case, ids in rankings.items():
+            score_saved_ranking(
+                archive,
+                ("math:" + args.repetition, configuration + ":" + stage, case),
+                identity,
+                ids,
+                references.get(case),
+                evaluator="ranking-v1",
+                cutoffs=cutoffs,
+            )
         metrics = ranking_metrics(rankings, references, cutoffs=cutoffs)
         recalls[stage] = {f"recall@{k}": metrics[f"R@{k}"] for k in cutoffs}
     report.update(

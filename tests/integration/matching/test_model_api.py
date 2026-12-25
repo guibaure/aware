@@ -7,9 +7,13 @@ from threading import Thread
 
 import pytest
 
+from aware import ExecutionManifest, Journal
+from aware.config import resolve
 from aware.matching import MatchingWorkflow, PipelineOutcome
+from aware.matching.execution import compile_matching_workflow
 from aware.matching.lexical import lexical_pipeline
 from aware.matching.model_api import ModelAPI, model_workflow, semantic_stage
+from tests.objectives import OBJECTIVE, RULES
 
 
 @pytest.fixture
@@ -243,6 +247,21 @@ def test_model_stages_project_queries_and_records(endpoint):
     assert calls[0][2]["input"] == ["bike", "cycle"]
     prompt = json.loads(calls[1][2]["messages"][1]["content"])
     assert prompt == {"query": "bike", "documents": ["bike", "cycle"]}
+
+
+def test_the_journal_saves_the_exact_ranking_request(endpoint, tmp_path):
+    client, calls = endpoint
+    flow = MatchingWorkflow.lexical().then("model", client.reranker("rank"))
+    spec = ExecutionManifest("v1", *resolve({}, {}, None), OBJECTIVE)
+    bindings = {"catalogue": {"a": "red bike", "b": "bike"}, "catalogue_revision": "1"}
+    _, tools, _ = compile_matching_workflow(flow, bindings, spec)
+    session = Journal(tmp_path / "db", RULES).open("job", spec)
+    tools["match"].durable({"queries": ["bike"]}, "0", session)
+    with session.journal.transaction() as db:
+        ((saved,),) = db.execute("select input from operations where output is not null")
+    request = json.loads(saved)[0]["request"]
+    ((_, _, sent),) = calls
+    assert request == {**sent, "provider": client.base_url}
 
 
 def test_quick_start_sends_only_the_text_of_the_records(endpoint, monkeypatch):

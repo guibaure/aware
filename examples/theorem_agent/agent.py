@@ -1,4 +1,4 @@
-"""The agent: what the model reads, the tools it can ask for, and the run that ends in a review."""
+"""The agent: what the model reads, the tools it can ask for, and the checks."""
 
 from __future__ import annotations
 
@@ -12,18 +12,13 @@ from typing import Any
 
 from aware import (
     Action,
-    ActionPolicy,
     DecisionContext,
     Group,
     ObjectiveSpec,
     Observation,
-    SQLiteRunStore,
-    WorkflowRunner,
-    WorkflowTool,
 )
 from aware.matching import MatchingWorkflow, PipelineOutcome
 from examples.math_results_pilot.pilot import Pilot, Row, pipeline, symbols
-from examples.theorem_agent.model import ChatModel
 
 State = dict[str, Any]
 RESULTS = Path(__file__).resolve().parent / "results"
@@ -141,7 +136,6 @@ class Series:
             "seen": seen,
             "searches": [],
             "suggestions": None,
-            "decisions": None,
             "usage": {"prompt_tokens": 0, "completion_tokens": 0},
         }
 
@@ -155,12 +149,6 @@ def read_rows(file: Path) -> list[Row]:
         return []
     with file.open(encoding="utf8") as lines:
         return [json.loads(line) for line in lines]
-
-
-def append_rows(file: Path, rows: Iterable[Mapping[str, object]]) -> None:
-    file.parent.mkdir(parents=True, exist_ok=True)
-    with file.open("a", encoding="utf8") as target:
-        target.write("".join(dump(row) + "\n" for row in rows))
 
 
 def _similar(
@@ -409,23 +397,22 @@ def answer(state: State, content: Row) -> State:
     return {**state, "call": None, "messages": [*state["messages"], message]}
 
 
-def agent_tools(pilot: Pilot, model: ChatModel, name: str) -> dict[str, WorkflowTool[State]]:
-    def ask_model(state: State, key: str) -> State:
-        response = model.chat(name, state["messages"], max_completion_tokens=16_000)
-        text = response["choices"][0]["message"].get("content") or ""
-        used = response.get("usage") or {}
-        state = {
-            **state,
-            # Some providers refuse an empty message in the history.
-            "messages": [*state["messages"], {"role": "assistant", "content": text or "(empty)"}],
-            "usage": {k: v + (used.get(k) or 0) for k, v in state["usage"].items()},
-        }
-        try:
-            return {**state, "call": parse_call(text, state["tools"])}
-        except ValueError as error:
-            return answer(state, {"error": str(error)})
+def interpret(state: State, text: str, used: Row) -> State:
+    """Read one reply and add its token counts."""
+    state = {
+        **state,
+        # Some providers refuse an empty message in the history.
+        "messages": [*state["messages"], {"role": "assistant", "content": text or "(empty)"}],
+        "usage": {k: v + (used.get(k) or 0) for k, v in state["usage"].items()},
+    }
+    try:
+        return {**state, "call": parse_call(text, state["tools"])}
+    except ValueError as error:
+        return answer(state, {"error": str(error)})
 
-    def search(state: State, key: str) -> State:
+
+def agent_tools(pilot: Pilot) -> dict[str, Callable[[State], State]]:
+    def search(state: State) -> State:
         text = state["call"]["value"]
         if not isinstance(text, str):
             return answer(state, {"error": "search expects a text"})
@@ -438,7 +425,7 @@ def agent_tools(pilot: Pilot, model: ChatModel, name: str) -> dict[str, Workflow
         searches, seen = [*state["searches"], text], [*state.get("seen", ()), *ids]
         return answer({**state, "searches": searches, "seen": seen}, found)
 
-    def read(state: State, key: str) -> State:
+    def read(state: State) -> State:
         ids = state["call"]["value"]
         hidden = pilot.problems[state["problem"]]["candidate_exclusions"]
         known = state["seen"] if state.get("strict") else pilot.results.keys() - set(hidden)
@@ -450,7 +437,7 @@ def agent_tools(pilot: Pilot, model: ChatModel, name: str) -> dict[str, Workflow
             return answer(state, {"error": "read expects one to five ids of search results"})
         return answer(state, {"results": shown(pilot, ids, LONG)})
 
-    def submit(state: State, key: str) -> State:
+    def submit(state: State) -> State:
         rows = state["call"]["value"]
         if (
             not isinstance(rows, list)
@@ -480,47 +467,4 @@ def agent_tools(pilot: Pilot, model: ChatModel, name: str) -> dict[str, Workflow
         ]
         return {**state, "call": None, "suggestions": suggestions}
 
-    return {
-        "ask_model": WorkflowTool("ask_model", ask_model, external_effect=True),
-        "search": WorkflowTool("search", search),
-        "read": WorkflowTool("read", read),
-        "submit": WorkflowTool("submit", submit),
-    }
-
-
-class Driver:
-    """Runs the tool that the model asks for, until it submits and a person decides."""
-
-    identity = "theorem-agent-v1"
-    objective = OBJECTIVE
-
-    def choose(self, state: State, tools: tuple[str, ...]) -> str | None:
-        if state["suggestions"] is None:
-            return str(state["call"]["tool"]) if state["call"] else "ask_model"
-        return "record_decisions" if state["decisions"] is None else None
-
-
-def make_runner(
-    folder: Path, tools: Mapping[str, WorkflowTool[State]] | None = None
-) -> WorkflowRunner[State]:
-    """Return the runner of a results folder. Without the agent's tools, it can only review."""
-    decisions = folder / "decisions.jsonl"
-
-    def record_decisions(state: State, key: str) -> State:
-        # A retry after an interruption has the same key.
-        if not any(row["key"] == key for row in read_rows(decisions)):
-            append_rows(decisions, ({**row, "key": key} for row in state["decisions"]))
-        return state
-
-    folder.mkdir(parents=True, exist_ok=True)
-    record = WorkflowTool("record_decisions", record_decisions, external_effect=True)
-    return WorkflowRunner(
-        {**(tools or {}), "record_decisions": record},
-        SQLiteRunStore(folder / "runs.sqlite3"),
-        driver=Driver(),
-        policies={
-            "ask_model": ActionPolicy.AUTOMATIC,
-            "record_decisions": ActionPolicy.APPROVAL,
-        },
-        rules=RULES,
-    )
+    return {"search": search, "read": read, "submit": submit}

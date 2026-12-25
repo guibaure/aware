@@ -69,6 +69,14 @@ All notable changes are recorded here. The format follows
   reservation and the work that they start.
 - Linked runs, with `Journal.fork`, for a change of objective, prompt or policy. They share one
   budget, and reuse earlier results only if the stated dependencies haven't changed.
+- `StaleDecisionError`: the constraints are checked again just before the work of a decision
+  starts. `decide` then withdraws that work and decides again.
+- `WithArtifacts` gives a component of a worker the artifacts of its run.
+- `schedule` accepts one function per target, and `generate_prompt` a `check` that can refuse a
+  generated definition.
+- Durable matching saves each prepared catalogue once per journal.
+- `BenchmarkRunner.reevaluate` keeps the failed executions, and the maths pilot saves its rankings
+  before it scores them.
 - Theorem agent example: a fixed policy that accepts, disputes or refuses each suggestion, rulings
   on objections, and verdicts recomputed from the exports.
 
@@ -77,6 +85,16 @@ All notable changes are recorded here. The format follows
 - `WorkflowDefinition`, `AgentDriver`, `ExecutionManifest` and `DelegationSpec` require an
   objective, and `WorkflowRunner` or `Journal` the rules that it names. The workflows of a
   coordinator are `aware.control.Workflow` values.
+- A client that replaces a run sends its `revision`, and is refused if the run has progressed.
+  `/status` returns the verdict `indeterminate` until the run completes.
+- A child inherits only the deadline and the execution settings of its parent.
+- A disputed proposal and an excluded candidate need evidence.
+- `Artifacts.adopt` accepts the artifacts of the children of the replaced run. It refuses a rerun an
+  artifact that the reply of a model refers to.
+- Theorem agent example: every command uses the operation journal, in `results/` unless
+  `--state-dir` names another folder. `runs.sqlite3` is no longer read. The identity of a run has
+  changed too: a repeated command doesn't find the runs of an earlier version and calls the model
+  again. Finish them with that version first.
 - Cancelling a run returns the calls that its children never sent. It used to keep them reserved.
 - Python 3.11 is the oldest supported version. Python 3.10 reached its end of life in
   October 2026.
@@ -95,3 +113,9 @@ All notable changes are recorded here. The format follows
 
 - The SQLite stores and `SQLiteCatalogue` close every connection after use.
 - `ModelAPI` closes its connection when the model server returns an error.
+- `resolution="completed"` left the operation of the step pending in the journal, so the run could
+  not complete.
+- An opaque matching stage that calls a model was counted twice against the budget.
+- On Python 3.11, children that ran in parallel could block each other for five seconds, then stop
+  with "database is locked".
+- The saved request of `ModelAPI.reranker` lacked its response format.

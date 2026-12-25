@@ -6,8 +6,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
-from functools import cached_property
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import local
 from typing import Any, Protocol, cast
@@ -86,6 +85,10 @@ class OperationPendingError(RuntimeError):
 
 class UncertainOperationError(RuntimeError):
     """A call was sent, and nobody knows its outcome. Reconcile it, or authorise another."""
+
+
+class StaleDecisionError(RuntimeError):
+    """The context no longer allows the work that a decision reserved. Decide again."""
 
 
 class _OperationChangedError(RuntimeError):
@@ -239,7 +242,13 @@ class Journal:
             return Session(self, key, row[0], row[1], json.loads(current)["settings"])
 
     def fork(
-        self, predecessor: str, key: str, manifest: ExecutionManifest, *, reason: str
+        self,
+        predecessor: str,
+        key: str,
+        manifest: ExecutionManifest,
+        *,
+        reason: str,
+        revision: int | None = None,
     ) -> "Session":
         """Start a run that replaces another one, or open it again.
 
@@ -254,9 +263,11 @@ class Journal:
             key: Identifier of the new run.
             manifest: What changes, and what stays the same.
             reason: Why the run was replaced.
+            revision: The revision of the predecessor that the caller has read. By default, any.
 
         Raises:
-            RuntimeError: If `key` is already another run.
+            RuntimeError: If `key` is already another run, or if the predecessor has progressed
+                since the given revision.
             ValueError: If the reason is missing, if the predecessor is a child or doesn't
                 exist, or if the saved link or manifest differs.
         """
@@ -275,6 +286,8 @@ class Journal:
                 ).fetchone()
                 if not row:
                     raise ValueError("Expected a run other than a child")
+                if revision is not None and revision != row[0]:
+                    raise RuntimeError("Stale revision")
                 if not db.execute(
                     "select 1 from events where run=? and kind in ('terminal','cancelled')",
                     (predecessor,),
@@ -378,13 +391,24 @@ class Session:
     settings: dict[str, Any]
 
     retry_pending: bool = False
+    _objective: ObjectiveSpec | None = field(default=None, init=False, repr=False)
 
-    @cached_property
+    # On Python 3.11, `cached_property` holds one lock for every session while it reads. A thread
+    # that needs it inside a transaction would block the thread that holds it.
+    @property
     def objective(self) -> ObjectiveSpec:
         """What the current step must achieve. A run starts with the objective of its manifest."""
-        with self.journal.transaction() as db:
-            (saved,) = db.execute("select manifest from runs where id=?", (self.key,)).fetchone()
-        return ExecutionManifest.decode(saved).objective
+        if self._objective is None:
+            with self.journal.transaction() as db:
+                (saved,) = db.execute(
+                    "select manifest from runs where id=?", (self.key,)
+                ).fetchone()
+            self._objective = ExecutionManifest.decode(saved).objective
+        return self._objective
+
+    @objective.setter
+    def objective(self, value: ObjectiveSpec) -> None:
+        self._objective = value
 
     @contextmanager
     def change(self, location: str, kind: str) -> Iterator[sqlite3.Connection]:
@@ -832,6 +856,8 @@ class Session:
 
         Raises:
             OperationPendingError: If the executor deferred the reply and it hasn't arrived.
+            StaleDecisionError: If a constraint of the objective now refuses a decided operation,
+                or if its decision was withdrawn.
             RuntimeError: If the outcome is unknown, a budget is used, or the session is stale.
         """
         payload = encode([inputs, model])
@@ -929,12 +955,23 @@ class Session:
                 raise RuntimeError("Step limit")
             # A call replaces the reservation that a decision made for it.
             reserved = db.execute(
-                "delete from operations where run=? and location=? and attempt is null "
-                "returning input",
-                pair,
+                "select input from operations where run=? and location=? and attempt is null", pair
             ).fetchone()
-            if reserved and reserved[0] != payload:
-                raise ValueError("Operation input changed")
+            if reserved:
+                if reserved[0] != payload:
+                    raise ValueError("Operation input changed")
+                from aware.decisions import recheck
+
+                recheck(self, location)
+            elif (
+                not n
+                and db.execute(
+                    "select 1 from decisions where run=? and exists "
+                    "(select 1 from json_each(data,'$.reserved') where value=?)",
+                    pair,
+                ).fetchone()
+            ):
+                raise StaleDecisionError(f"{location}: its decision was withdrawn")
             if model:
                 limit = self.settings["max_model_calls"]
                 if not reserved and sum(budget(db, self.key)) >= limit:

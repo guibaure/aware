@@ -206,8 +206,9 @@ class WorkflowRunner(Generic[State]):
 
         Raises:
             KeyError: If the run is unknown.
-            ValueError: If the run belongs to another workflow, or if the answer does not fit
-                its status.
+            ValueError: If the run belongs to another workflow, if the answer does not fit its
+                status, or if "completed" is not the way to settle the operation that the
+                session still waits for.
         """
         if self.session and run_id != self.session.key:
             raise ValueError("Session run ID mismatch")
@@ -238,9 +239,9 @@ class WorkflowRunner(Generic[State]):
             if resolution == "completed":
                 if completed_state is _UNSET:
                     raise ValueError("completed resolution requires the resulting state")
-                self._complete(
-                    row, _pending(row), cast(State, completed_state), "resolved_completed"
-                )
+                state = cast(State, completed_state)
+                if not self._settle(row, state):
+                    self._complete(row, _pending(row), state, "resolved_completed")
                 return self._advance(row) if row["status"] == "ready" else self._result(row)
             if resolution != "retry":
                 raise ValueError("resolution must be retry or completed")
@@ -394,13 +395,6 @@ class WorkflowRunner(Generic[State]):
             finally:
                 self.session.retry_pending, self.session.objective = previous
 
-        def commit(db: sqlite3.Connection, encoded: str) -> None:
-            if isinstance(self.store, JournalRunStore):
-                next_row = row.copy()
-                self._transition(next_row, encoded)
-                self.store.write(db, next_row, (tool.name, "completed"))
-                row.update(next_row)
-
         def invoke(op: OperationContext) -> OperationResult:
             state = tool.run(self.codec.decode(op.inputs["state"]), key)
             return OperationResult(self.codec.encode(state), {})
@@ -412,10 +406,26 @@ class WorkflowRunner(Generic[State]):
                 invoke,
                 lambda value: value,
                 model=tool.name in self.model_tools,
-                commit=commit,
+                commit=self._commit(row, tool.name, "completed"),
                 retry=retry,
             )
         )
+
+    def _commit(
+        self, row: RunRecord, tool_name: str, outcome: str
+    ) -> Callable[[sqlite3.Connection, str], None] | None:
+        """Save the transition with the output of its operation, if one database holds both."""
+        store = self.store
+        if not isinstance(store, JournalRunStore):
+            return None
+
+        def commit(db: sqlite3.Connection, encoded: str) -> None:
+            next_row = row.copy()
+            self._transition(next_row, encoded)
+            store.write(db, next_row, (tool_name, outcome))
+            row.update(next_row)
+
+        return commit
 
     def _policy(self, tool: WorkflowTool[State], row: RunRecord) -> ActionPolicy:
         rule = self.policies.get(tool.name)
@@ -448,6 +458,38 @@ class WorkflowRunner(Generic[State]):
         self._transition(row, self.codec.encode(state))
         self.store.save(row, event=(tool_name, outcome))
         return self._result(row)
+
+    def _settle(self, row: RunRecord, state: State) -> bool:
+        """Give the journal the known outcome of a step, whose operation would stay pending.
+
+        Returns:
+            Whether the transition of the run was saved too.
+        """
+        if self.session is None:
+            return False
+        with self.session.journal.transaction() as db:
+            pending = db.execute(
+                "select o.location,o.input,o.attempt,coalesce(o.raw,a.raw) from operations o "
+                "join attempts a on a.id=o.attempt where o.run=? and o.output is null",
+                (self.session.key,),
+            ).fetchall()
+
+        def sent(op: OperationContext) -> OperationResult:
+            raise RuntimeError("The effect took place")
+
+        commit = self._commit(row, _pending(row), "resolved_completed")
+        for location, saved, attempt, raw in pending:
+            if location != f"tool/{row['step_count']}/{_pending(row)}":
+                raise ValueError(f"Reconcile the operation {location!r} of this step, then retry")
+            if raw is not None:
+                raise ValueError("The reply of this step is saved: resume with a retry")
+            known = OperationResult(self.codec.encode(state), {})
+            self.session.reconcile(location, attempt, known, "resolved_completed")
+            inputs, model = json.loads(saved)
+            self.session.perform(
+                location, inputs, sent, lambda value: value, model=model, commit=commit
+            )
+        return bool(pending) and commit is not None
 
     def _transition(self, row: RunRecord, encoded: str) -> None:
         next_step = (

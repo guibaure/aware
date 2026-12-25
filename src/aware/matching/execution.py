@@ -35,7 +35,9 @@ def compile_matching_workflow(
 
     def durable(state: Any, key: str, session: Session) -> Any:
         codec = MatchingCodec()
-        scope = Scope(session, "match/" + key, digest([identity, codec.encode(state)]), models)
+        root = "match/" + key
+        inputs = digest([identity, codec.encode(state)])
+        scope = Scope(session, root, inputs, models, identity, root)
         with recording(scope):
             return checkpoint("result", match, state, key)
 

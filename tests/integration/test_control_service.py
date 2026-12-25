@@ -1,3 +1,4 @@
+import base64
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -11,11 +12,12 @@ import pytest
 
 import aware.service
 import aware.worker
-from aware import ExecutionManifest, Journal, OperationResult
+from aware import ArtifactRef, ExecutionManifest, Journal, OperationResult
 from aware.config import resolve
 from aware.control import Workflow
 from aware.execution import OperationContext
 from aware.service import coordinator
+from aware.worker import WithArtifacts
 from tests.objectives import OBJECTIVE, RULES
 
 WORKER = "w" * 32
@@ -431,3 +433,32 @@ def test_disconnected_start_runs_once(tmp_path):
         state = post(transport.address, "/status", {"run": "demo"})
         assert state["status"] == "completed" and state["output"] == 10
     assert calls == [5]
+
+
+def test_a_component_reads_and_publishes_the_artifacts_of_its_run(tmp_path):
+    session = Journal(tmp_path / "db", RULES).open(
+        "job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE)
+    )
+    clients = []
+
+    def shout(ref, artifacts):
+        clients.append(artifacts)
+        with pytest.raises(RuntimeError, match="403"):
+            artifacts.read({**ref, "owner": "another"})
+        return artifacts.put(artifacts.read(ref).upper())
+
+    with (
+        ThreadPoolExecutor(1) as pool,
+        coordinator(None, 5, 1, WORKER, journal=session.journal) as transport,
+    ):
+        files = transport.control.artifacts
+        with session.journal.transaction() as db:
+            body = {"data": base64.b64encode(b"text").decode()}
+            ref = transport.control.artifact(db, "/artifacts/put", "job", body)
+        port, components = transport.address[1], {"shout-v1": WithArtifacts(shout)}
+        worker = pool.submit(aware.worker.work, port, WORKER, None, once=True, registry=components)
+        saved = session.perform("shout", {"ref": ref}, transport.using("shout-v1"), dict)
+        worker.result(timeout=5)
+        assert files.read("job", ArtifactRef(**saved)) == b"TEXT"
+        with pytest.raises(RuntimeError, match="403"):
+            clients[0].put(b"The reply has been sent.")

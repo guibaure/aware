@@ -1,18 +1,30 @@
 """Failures, cancellation, resolution and audited changes in a group of children."""
 
+import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Barrier
+from time import sleep
+
 import pytest
 
 from aware import (
     BudgetGrant,
     ChildFailedError,
+    Delegate,
     DelegationSpec,
     ExecutionManifest,
+    Join,
     Journal,
     OperationPendingError,
     OperationResult,
     ResolutionResult,
+    Step,
+    WorkflowDefinition,
+    WorkflowRunner,
     child_session,
     delegate,
+    finish,
     join,
     schedule,
     settle,
@@ -82,6 +94,8 @@ def test_a_resolution_covers_every_proposal(tmp_path):
         "missing": ResolutionResult((good,), (), "why"),
         "failed": ResolutionResult((good, bad), (), "why"),
         "silent": ResolutionResult((good,), (dispute,), " "),
+        "unproven": ResolutionResult((good,), ({"run_id": bad},), "why"),
+        "blank": ResolutionResult((good,), ({**dispute, "evidence": ""},), "why"),
     }.items():
         with pytest.raises(ValueError, match="proposal"):
             settle(parent, location, joined, lambda _, result=invalid: result)
@@ -202,3 +216,127 @@ def test_a_closed_child_has_no_pending_operation(tmp_path):
         pending = Control(journal, {}, 5).status(db, "p")["pending"]
     # Only the child that is still open can be reconciled.
     assert [item["run"] for item in pending] == [delegate(parent, "g", SPECS)[1]]
+
+
+def test_a_child_receives_nothing_that_was_not_transmitted(tmp_path):
+    journal, manifest, _ = start(tmp_path)
+    private = {**manifest.settings, "private_note": "for the parent", "deadline": 4e9}
+    parent = journal.open("q", replace(manifest, settings=private))
+    seen = []
+
+    def run(child):
+        seen.append(child.settings)
+        grandchild = (DelegationSpec("leaf-v1", "leaf", ("model",), BudgetGrant(0), OBJECTIVE),)
+        schedule(child, "nested", grandchild, lambda leaf: seen.append(leaf.settings))
+
+    schedule(parent, "g", SPECS, run)
+    assert [settings["context"] for settings in seen] == [0, "leaf", 1, "leaf"]
+    for settings in seen:
+        assert "private_note" not in settings
+        assert settings["deadline"] == 4e9
+        assert settings["timeout"] == manifest.settings["timeout"]
+
+
+def test_each_target_has_its_function(tmp_path):
+    journal, _, parent = start(tmp_path)
+    specs = SPECS[0], replace(SPECS[1], target="critic-v1")
+    roles = {"task-v1": lambda child: "task", "critic-v1": lambda child: "critic"}
+    with pytest.raises(ValueError, match="critic-v1"):
+        schedule(parent, "g", specs, {"task-v1": pytest.fail})
+    with journal.transaction() as db:
+        assert db.execute("select count(*) from links").fetchone() == (0,)
+    joined = schedule(parent, "g", specs, roles)
+    assert [child.output for child in joined.children] == ["task", "critic"]
+    assert schedule(parent, "g", specs, dict.fromkeys(roles, pytest.fail)) == joined
+
+
+def test_children_that_delegate_together_never_exceed_the_grant(tmp_path):
+    """Two children compete, and each result that returns calls is published twice."""
+    _, _, parent = start(tmp_path, max_model_calls=4, parallelism=2)
+    together = Barrier(2, timeout=5)
+
+    def ask(run, name):
+        return run.perform(name, {}, reply("ok"), str, model=True)
+
+    def work(child):
+        together.wait()
+        with pytest.raises(RuntimeError, match="Insufficient grant"):
+            delegate(child, "large", (replace(SPECS[0], budget=BudgetGrant(3)),))
+        (key,) = delegate(child, "small", (SPECS[0],))
+        with pytest.raises(RuntimeError, match="Model call limit"):
+            ask(child, "reserved")
+        nested = child_session(child, key)
+        ask(nested, "used")
+        together.wait()
+        for _ in range(2):
+            finish(nested, "done")
+        ask(child, "returned")
+        with pytest.raises(RuntimeError, match="Model call limit"):
+            ask(child, "exhausted")
+        return "done"
+
+    with pytest.raises(RuntimeError, match="Insufficient grant"):
+        delegate(parent, "g", (*SPECS, SPECS[0]))
+    schedule(parent, "g", SPECS, work)
+    assert parent.usage()["calls"] == 4
+    assert (parent.context().used, parent.context().left) == (4, 0)
+
+
+def test_a_transaction_reads_an_objective_while_another_session_waits(tmp_path):
+    journal, _, parent = start(tmp_path)
+    first, second = (child_session(parent, key) for key in delegate(parent, "g", SPECS))
+    with ThreadPoolExecutor(1) as pool:
+        with journal.transaction():
+            waiting = pool.submit(lambda: second.objective)
+            sleep(0.2)  # Without it, the test could pass by luck, but never fail.
+            assert first.objective == OBJECTIVE.within(parent.objective)
+        assert waiting.result() == first.objective
+
+
+def test_one_worker_process_serves_a_group_whose_parent_waits(tmp_path):
+    from aware.service import local_worker
+    from examples.theorem_agent.model import Placeholder
+
+    journal, manifest, _ = start(tmp_path)
+    messages = [{}, {"content": json.dumps({"theorem": "x"})}]
+    received = []
+
+    def runner():
+        steps = Step("spawn", "spawn", "collect"), Step("collect", "collect")
+        return WorkflowRunner(
+            {
+                "spawn": Delegate(lambda state: SPECS).tool("spawn"),
+                "collect": Join(
+                    lambda state, group: received.append(group) or len(group.children)
+                ).tool("collect"),
+            },
+            definition=WorkflowDefinition("v1", steps, "spawn", OBJECTIVE),
+            session=journal.open("p", manifest),
+        )
+
+    parent = runner()
+    assert parent.start({}).status == "waiting_children"
+    with journal.transaction() as db:
+        keys = [row[0] for row in db.execute("select child from links order by position")]
+    children = [child_session(parent.session, key) for key in keys]
+    with local_worker(Placeholder(), 30, 1, journal=journal) as execute:
+
+        def work(child):
+            job = {"model": "m", "messages": messages}
+            output = child.perform("ask", job, execute, lambda raw: raw["choices"][0], model=True)
+            finish(child, output["message"]["content"])
+
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(work, children))
+    for _ in range(2):
+        done = runner().resume("p")
+        assert (done.status, done.state) == ("completed", 2)
+    (group,) = received
+    assert [(child.run_id, child.output) for child in group.children] == [
+        (key, '{"search": "x"}') for key in keys
+    ]
+    with journal.transaction() as db:
+        assert db.execute("select count(*),count(raw) from attempts where run<>'p'").fetchone() == (
+            2,
+            2,
+        )

@@ -1,8 +1,10 @@
 """Run preinstalled components and deliver receipts over authenticated HTTP."""
 
+import base64
 import json
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from multiprocessing import parent_process
 from threading import Event, Thread
@@ -10,6 +12,32 @@ from typing import Any
 from uuid import uuid4
 
 RECONNECT = (1, 2, 4, 8, 16)  # Seconds between two attempts to ask for work or to deliver it.
+
+
+class ArtifactClient:
+    """The artifacts of the run that a component works for, until the component replies."""
+
+    def __init__(self, send: Callable[[str, dict[str, Any]], dict[str, Any]]):
+        self._send = send
+
+    def put(self, data: bytes) -> dict[str, Any]:
+        """Publish an artifact, and return the fields of its `ArtifactRef` for the reply."""
+        return self._send("/artifacts/put", {"data": base64.b64encode(data).decode()})
+
+    def read(self, ref: Mapping[str, Any]) -> bytes:
+        """Read an artifact of the run from the fields of its `ArtifactRef`.
+
+        Raises:
+            RuntimeError: If it belongs to another run or doesn't exist.
+        """
+        return base64.b64decode(self._send("/artifacts/read", {"ref": dict(ref)})["data"])
+
+
+@dataclass(frozen=True)
+class WithArtifacts:
+    """Register a component that also receives an `ArtifactClient`, as `artifacts`."""
+
+    run: Callable[..., Any]
 
 
 def request(
@@ -51,16 +79,20 @@ def work(
     host: str | None = None,
     *,
     once: bool = False,
-    registry: Mapping[str, Callable[..., Any]] | None = None,
+    registry: Mapping[str, Callable[..., Any] | WithArtifacts] | None = None,
     attached: bool = False,
 ) -> None:
     """Poll without journal access. Only locally registered components may run.
+
+    A component receives the inputs of its operation as keyword arguments.
 
     Returns when the coordinator stops, and raises if it stays unreachable. An attached worker
     also returns when the process that started it has died, because its model may be obsolete.
     """
     parent = parent_process() if attached else None
-    components = dict(registry) if registry is not None else {"chat-v1": model.chat}
+    components: dict[str, Callable[..., Any] | WithArtifacts] = (
+        dict(registry) if registry is not None else {"chat-v1": model.chat}
+    )
     worker = uuid4().hex
 
     def send(path: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -98,8 +130,17 @@ def work(
 
         thread = Thread(target=heartbeat, daemon=True)
         thread.start()
+
+        def exchange(
+            path: str, body: dict[str, Any], auth: dict[str, Any] = lease
+        ) -> dict[str, Any]:
+            return insist(path, {**auth, **body})
+
         try:
-            result = {"raw": components[job["component"]](**job["inputs"])}
+            component, inputs = components[job["component"]], job["inputs"]
+            if isinstance(component, WithArtifacts):
+                component, inputs = component.run, {**inputs, "artifacts": ArtifactClient(exchange)}
+            result = {"raw": component(**inputs)}
         except Exception as exc:
             result = {"error": type(exc).__name__}
         finally:
