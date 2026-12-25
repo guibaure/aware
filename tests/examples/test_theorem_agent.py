@@ -96,6 +96,7 @@ def execute(pilot, folder, model, series, limit, retry=False):
     with (
         patch.object(durable, "load_pilot", return_value=pilot),
         patch.object(durable, "connect", return_value=(model, series.model)),
+        patch.object(durable, "summary", return_value=""),
     ):
         durable.run(options, origins, [series.approach], limit, False, None, None, retry)
 
@@ -607,6 +608,7 @@ def test_run_with_a_model_named_in_the_file(command, tmp_path):
 
 
 def test_plain_command_reuses_a_raw_reply(command, tmp_path, monkeypatch):
+    monkeypatch.setattr(durable, "summary", lambda pilot, folder: "")
     model = Scripted({"submit": [suggestion("a")]})
     monkeypatch.setattr(durable, "connect", lambda chosen, timeout: (model, "m"))
     with (
@@ -705,6 +707,7 @@ def test_published_runs_and_shared_decisions(pilot, command, tmp_path, monkeypat
 
 
 def test_manifest_origins(command, tmp_path, monkeypatch):
+    monkeypatch.setattr(durable, "summary", lambda pilot, folder: "")
     monkeypatch.setenv("AGENT_MODEL", "from-environment")
     monkeypatch.setenv("MODEL_BASE_URL", "https://example.org/v1")
     monkeypatch.setenv("MODEL_API_KEY", "secret")
