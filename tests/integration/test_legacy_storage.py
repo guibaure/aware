@@ -10,6 +10,7 @@ from aware.benchmark import BenchmarkRunner
 from aware.contracts import WorkflowTool
 from aware.evaluation import EvaluationCase, EvaluationResult, binary_metrics
 from aware.runtime import WorkflowRunner
+from tests.objectives import OBJECTIVE, RULES
 
 
 def _restore(tmp_path, name):
@@ -47,8 +48,10 @@ def test_legacy_completed_approval_and_uncertain_runs(tmp_path):
                 "legacy-run-v1",
                 (Step("first", "increment", "send"), Step("send", "send")),
                 "first",
+                OBJECTIVE,
             ),
             policies={"send": ActionPolicy.APPROVAL},
+            rules=RULES,
         )
 
     completed = runner().resume("done")
@@ -75,9 +78,13 @@ def test_legacy_uncertain_retry_keeps_original_idempotency_key(tmp_path):
         },
         SQLiteRunStore(path),
         definition=WorkflowDefinition(
-            "legacy-run-v1", (Step("first", "increment", "send"), Step("send", "send")), "first"
+            "legacy-run-v1",
+            (Step("first", "increment", "send"), Step("send", "send")),
+            "first",
+            OBJECTIVE,
         ),
         policies={"send": ActionPolicy.AUTOMATIC},
+        rules=RULES,
     )
     assert runner.resume("uncertain", resolution="retry").status == "completed"
     assert calls == [hashlib.sha256(b"uncertain:1:send").hexdigest()]

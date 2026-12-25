@@ -4,6 +4,7 @@ from aware import ExecutionManifest, Journal, MatchingWorkflow, WorkflowRunner
 from aware.config import resolve
 from aware.matching import Candidate, CandidateBatch
 from aware.matching.execution import compile_matching_workflow
+from tests.objectives import OBJECTIVE, RULES
 
 
 def test_independent_matching_recovery(tmp_path):
@@ -24,11 +25,11 @@ def test_independent_matching_recovery(tmp_path):
     flow = MatchingWorkflow(query_id=str, stages={"first": first, "second": second})
     records = {"a": "apple", "p": "pear"}
     state = {"queries": ["1", "2"], "excluded_by_id": {"2": ["a"]}}
-    spec = ExecutionManifest("fruit-v1", *resolve({}, {}, tmp_path / "none"))
+    spec = ExecutionManifest("fruit-v1", *resolve({}, {}, tmp_path / "none"), OBJECTIVE)
     definition, tools, codec = compile_matching_workflow(
         flow, {"catalogue": records, "catalogue_revision": "1", "external_effect": False}, spec
     )
-    journal = Journal(tmp_path / "db")
+    journal = Journal(tmp_path / "db", RULES)
 
     def runner():
         return WorkflowRunner(
@@ -63,7 +64,7 @@ def test_lexical_preparation_once_per_view(tmp_path):
         return record
 
     flow = MatchingWorkflow.lexical(record_text=text)
-    spec = ExecutionManifest("v1", *resolve({}, {}, tmp_path / "none"))
+    spec = ExecutionManifest("v1", *resolve({}, {}, tmp_path / "none"), OBJECTIVE)
     definition, tools, codec = compile_matching_workflow(
         flow,
         {
@@ -73,7 +74,7 @@ def test_lexical_preparation_once_per_view(tmp_path):
         },
         spec,
     )
-    journal = Journal(tmp_path / "db")
+    journal = Journal(tmp_path / "db", RULES)
     state = {"queries": ["pear", "apple"]}
     result = WorkflowRunner(
         tools, definition=definition, codec=codec, session=journal.open("j", spec)
@@ -109,7 +110,7 @@ def filters(verdicts):
 
 
 def durable(flow, tmp_path):
-    spec = ExecutionManifest("v1", *resolve({}, {}, None))
+    spec = ExecutionManifest("v1", *resolve({}, {}, None), OBJECTIVE)
     definition, tools, codec = compile_matching_workflow(
         flow,
         {
@@ -119,7 +120,7 @@ def durable(flow, tmp_path):
         },
         spec,
     )
-    session = Journal(tmp_path / "db").open("job", spec)
+    session = Journal(tmp_path / "db", RULES).open("job", spec)
     return WorkflowRunner(tools, definition=definition, codec=codec, session=session)
 
 

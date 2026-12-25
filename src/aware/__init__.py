@@ -30,6 +30,7 @@ from aware.contracts import (
     WorkflowDefinition,
     WorkflowTool,
 )
+from aware.decisions import Action, Group, Intent, decide, decision_history
 from aware.evaluation import ranking_metrics
 from aware.execution import (
     ExecutionManifest,
@@ -39,9 +40,18 @@ from aware.execution import (
     OperationResult,
     PendingOperation,
     Session,
+    UncertainOperationError,
 )
 from aware.matching import MatchingWorkflow, index_records
 from aware.matching.model_api import ModelAPI, model_workflow
+from aware.objectives import (
+    Acceptance,
+    DecisionContext,
+    DecisionRecord,
+    ObjectiveSpec,
+    Observation,
+    assess,
+)
 from aware.policies import ActionPolicy
 from aware.prompts import ModelInvocationIdentity, PromptDefinition, RenderedPrompt, render_prompt
 from aware.runtime import WorkflowRunner
@@ -59,6 +69,8 @@ from aware.storage import (
 )
 
 __all__ = [
+    "Acceptance",
+    "Action",
     "ActionPolicy",
     "AgentDriver",
     "ArtifactRef",
@@ -70,9 +82,13 @@ __all__ = [
     "CaseReservation",
     "ChildFailedError",
     "ChildResult",
+    "DecisionContext",
+    "DecisionRecord",
     "Delegate",
     "DelegationSpec",
     "ExecutionManifest",
+    "Group",
+    "Intent",
     "Join",
     "JoinResult",
     "Journal",
@@ -80,6 +96,8 @@ __all__ = [
     "MatchingWorkflow",
     "ModelAPI",
     "ModelInvocationIdentity",
+    "ObjectiveSpec",
+    "Observation",
     "OperationContext",
     "OperationPendingError",
     "OperationResult",
@@ -96,11 +114,15 @@ __all__ = [
     "Session",
     "Step",
     "Subworkflow",
+    "UncertainOperationError",
     "WorkflowCodec",
     "WorkflowDefinition",
     "WorkflowRunner",
     "WorkflowTool",
+    "assess",
     "child_session",
+    "decide",
+    "decision_history",
     "delegate",
     "fail",
     "finish",

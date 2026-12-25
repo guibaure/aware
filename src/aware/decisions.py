@@ -1,0 +1,261 @@
+"""Choose the next action of a run, and save the choice with what it reserves."""
+
+import json
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from aware.agents import DelegationSpec, calls, prepare, reserve
+from aware.execution import Session, encode
+from aware.objectives import DecisionContext, DecisionRecord, ObjectiveSpec
+
+
+@dataclass(frozen=True)
+class Intent:
+    """An operation to reserve. Run it with `Session.perform` and the same arguments.
+
+    Attributes:
+        location: Stable name of the operation.
+        inputs: Its JSON inputs.
+        model: Whether it counts against the model budget.
+    """
+
+    location: str
+    inputs: Any
+    model: bool = False
+
+
+@dataclass(frozen=True)
+class Group:
+    """Children to reserve. Run them with `schedule`, or `delegate`, and the same arguments.
+
+    Attributes:
+        name: Stable name of the group.
+        specs: Its children.
+    """
+
+    name: str
+    specs: tuple[DelegationSpec, ...]
+
+
+@dataclass(frozen=True)
+class Action:
+    """A next step that a policy proposes.
+
+    Attributes:
+        name: What to do, such as "ask_critic", "wait", "abstain" or "stop".
+        reason: Why.
+        evidence: Identities of the observations that support it.
+        reserves: The work that it starts, if any.
+        wait: Whether the run decides again once its context has changed.
+    """
+
+    name: str
+    reason: str
+    evidence: tuple[str, ...] = ()
+    reserves: Intent | Group | None = None
+    wait: bool = False
+
+
+Policy = Callable[[DecisionContext], tuple[Action, ...]]
+
+
+def decide(session: Session, location: str, policy: str, propose: Policy) -> DecisionRecord:
+    """Choose an admissible action, and save it with its reservation.
+
+    An action is admissible if its evidence is available to the run, if it respects the
+    capabilities, the deadline and the limits, and if every constraint of the objective returns
+    True for it. The preferences then rank the admissible actions, most important first. A
+    constraint and a preference receive the context and the action, and a higher preference wins.
+    The first proposal wins a tie.
+
+    The decision, its reservation and its intent are saved in one transaction. If the context
+    changed after `propose` read it, nothing is saved and `propose` receives the new context. A
+    decision that is already saved is returned, unless it waits and the context has changed.
+
+    Args:
+        session: The run that decides.
+        location: Stable name of this decision, including its occurrence in a loop.
+        policy: Versioned name of `propose`.
+        propose: Returns the possible actions. It must only read its context. To consult a model,
+            call `Session.perform` first and let `propose` read the saved reply, which is not
+            requested again when the context changes.
+
+    Returns:
+        The decision. Its caller then carries out the action, outside any transaction.
+
+    Raises:
+        ValueError: If the decision was saved under another policy, or if a proposal is invalid.
+        RuntimeError: If no action is admissible. Propose one that reserves nothing, such as
+            waiting or stopping, to save that outcome.
+    """
+    if not location.strip() or not policy.strip():
+        raise ValueError("A decision requires a location and a policy")
+    session.objective.require(session.journal.rules)
+    while True:
+        context = session.context()
+        saved = _saved(session, location)
+        if saved:
+            if saved[-1].policy != policy:
+                raise ValueError("Decision policy changed")
+            if not saved[-1].waiting or saved[-1].context.same(context):
+                return saved[-1]
+        actions = propose(context)
+        if len({action.name for action in actions}) != len(actions):
+            raise ValueError("Actions require unique names")
+        record = _commit(session, location, len(saved), policy, context, actions)
+        if record:
+            return record
+
+
+def _commit(
+    session: Session,
+    location: str,
+    occurrence: int,
+    policy: str,
+    context: DecisionContext,
+    actions: tuple[Action, ...],
+) -> DecisionRecord | None:
+    """Save the best action, or return None if the context or the decision changed."""
+    rules = session.journal.rules
+    with session.journal.transaction() as db:
+        current = session.context()
+        (count,) = db.execute(
+            "select count(*) from decisions where run=? and location=?", (session.key, location)
+        ).fetchone()
+        if count != occurrence or not current.same(context):
+            return None
+        refused = {}
+        admissible = []
+        for action in actions:
+            if rule := _refusal(session, current, action):
+                refused[action.name] = rule
+            else:
+                admissible.append(action)
+        if not admissible:
+            raise RuntimeError(f"No admissible action: {refused}")
+        chosen = max(
+            admissible,
+            key=lambda action: tuple(
+                rules[name](current, action) for name in session.objective.preferences
+            ),
+        )
+        with session.change(location, "decided:" + chosen.name):
+            work = chosen.reserves
+            reserved: tuple[str, ...] = ()
+            if isinstance(work, Intent):
+                _reserve_operation(session, work)
+                reserved = (work.location,)
+            elif work:
+                if db.execute(
+                    "select 1 from links where parent=? and name=?", (session.key, work.name)
+                ).fetchone():
+                    raise ValueError("Group already exists")
+                children = prepare(session, work.name, work.specs)
+                reserve(db, session, work.name, work.specs, children)
+                reserved = tuple(children)
+            record = DecisionRecord(
+                location,
+                policy,
+                chosen.name,
+                chosen.reason,
+                chosen.evidence,
+                reserved,
+                chosen.wait,
+                refused,
+                current,
+            )
+            db.execute(
+                "insert into decisions values(?,?,?,?)",
+                (session.key, location, occurrence, encode(export(record))),
+            )
+    return record
+
+
+def _refusal(session: Session, context: DecisionContext, action: Action) -> str | None:
+    """Name the first rule that an action breaks."""
+    work = action.reserves
+    if not action.name.strip() or not action.reason.strip() or (work and action.wait):
+        raise ValueError("An action requires a name and a reason, and can't both start and wait")
+    if isinstance(work, Intent):
+        needed, cost = {"model" if work.model else "local"}, int(work.model)
+    else:
+        specs = work.specs if work else ()
+        needed = {capability for spec in specs for capability in spec.capabilities}
+        cost = calls(specs)
+    if not {item.identity for item in context.observations}.issuperset(action.evidence):
+        return "evidence"
+    if not needed <= set(context.capabilities):
+        return "capabilities"
+    if work and context.late:
+        return "deadline"
+    if cost and cost > context.left:
+        return "budget"
+    if isinstance(work, Intent) and _steps(session) >= session.settings["max_steps"]:
+        return "steps"
+    if isinstance(work, Group) and session.settings["max_depth"] < 1:
+        return "depth"
+    for name in session.objective.constraints:
+        if session.journal.rules[name](context, action) is not True:
+            return name
+    return None
+
+
+def _steps(session: Session) -> int:
+    with session.journal.transaction() as db:
+        (count,) = db.execute(
+            "select count(*) from operations where run=?", (session.key,)
+        ).fetchone()
+    return int(count)
+
+
+def _reserve_operation(session: Session, intent: Intent) -> None:
+    """Save what to run. `Session.perform` creates the attempt that it sends."""
+    with session.journal.transaction() as db:
+        if db.execute(
+            "select 1 from operations where run=? and location=?", (session.key, intent.location)
+        ).fetchone():
+            raise ValueError("Operation already exists")
+        db.execute(
+            "insert into operations values(?,?,?,NULL,NULL,NULL)",
+            (session.key, intent.location, encode([intent.inputs, intent.model])),
+        )
+
+
+def decision_history(session: Session) -> tuple[DecisionRecord, ...]:
+    """Return every decision of a run, oldest first."""
+    return _saved(session, None)
+
+
+def _saved(session: Session, location: str | None) -> tuple[DecisionRecord, ...]:
+    with session.journal.transaction() as db:
+        rows = db.execute(
+            "select data from decisions where run=? and location=coalesce(?,location) "
+            "order by rowid",
+            (session.key, location),
+        ).fetchall()
+        known = {item.identity: item for item in session.observations()}
+    records = []
+    for (data,) in rows:
+        fields = json.loads(data)
+        context = fields["context"]
+        fields["context"] = DecisionContext(
+            **{
+                **context,
+                "objective": ObjectiveSpec(**context["objective"]),
+                "observations": tuple(known[identity] for identity in context["observations"]),
+                "capabilities": tuple(context["capabilities"]),
+                "uncertain": tuple(tuple(item) for item in context["uncertain"]),
+            }
+        )
+        fields["evidence"] = tuple(fields["evidence"])
+        fields["reserved"] = tuple(fields["reserved"])
+        records.append(DecisionRecord(**fields))
+    return tuple(records)
+
+
+def export(record: DecisionRecord) -> dict[str, Any]:
+    """Convert a decision to JSON fields. Its context refers to observations by identity."""
+    fields = asdict(record)
+    fields["context"]["observations"] = [item.identity for item in record.context.observations]
+    return fields

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Generic, Protocol, TypeVar
 
 from aware.execution import Session
+from aware.objectives import Acceptance, ObjectiveSpec
 
 State = TypeVar("State")
 StateContra = TypeVar("StateContra", contravariant=True)
@@ -69,18 +70,24 @@ class WorkflowDefinition(Generic[State]):
             resume a run.
         steps: The steps. Their order does not matter.
         start: Name of the first step.
+        objective: What the workflow must achieve. Its steps inherit it. Change the identity
+            of the workflow with it.
 
     Raises:
         ValueError: If the identity is empty, a step name is empty or repeated, or a
             transition leads to an unknown step.
-        TypeError: If a step is not a Step, a Branch or a Subworkflow.
+        TypeError: If a step is not a Step, a Branch or a Subworkflow, or if the objective is
+            not an ObjectiveSpec.
     """
 
     identity: str
     steps: tuple[Step | Branch[State] | Subworkflow[State], ...]
     start: str
+    objective: ObjectiveSpec
 
     def __post_init__(self) -> None:
+        if not isinstance(self.objective, ObjectiveSpec):
+            raise TypeError("workflow requires an objective")
         by_name = {step.name: step for step in self.steps}
         if not self.identity or len(by_name) != len(self.steps) or self.start not in by_name:
             raise ValueError("workflow requires an identity, unique steps, and a valid start")
@@ -107,9 +114,11 @@ class AgentDriver(Protocol[StateContra]):
     Attributes:
         identity: Name and version of the driver. Only a runner with the same identity can
             resume a run.
+        objective: What the driver must achieve. Change the identity of the driver with it.
     """
 
     identity: str
+    objective: ObjectiveSpec
 
     def choose(self, state: StateContra, tools: tuple[str, ...]) -> str | None:
         """Return the name of the next tool, or None to complete the run.
@@ -155,6 +164,9 @@ class RunResult(Generic[State]):
         pending_tool: Tool that waits for an answer, or that failed.
         error: Reason why the run stopped, or an empty string.
         trace: The recorded events, oldest first.
+        acceptance: Whether the state achieves the objective, once the status is "completed".
+        nested: The same for each subworkflow, by qualified step name. All are judged on the
+            final state. The verdict on a skipped subworkflow is "indeterminate".
     """
 
     run_id: str
@@ -164,3 +176,5 @@ class RunResult(Generic[State]):
     pending_tool: str | None = None
     error: str = ""
     trace: tuple[Mapping[str, object], ...] = ()
+    acceptance: Acceptance = field(default_factory=Acceptance)
+    nested: Mapping[str, Acceptance] = field(default_factory=dict)

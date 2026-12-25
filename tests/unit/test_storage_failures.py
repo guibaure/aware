@@ -9,11 +9,12 @@ from aware import Journal
 from aware.control import Control
 from aware.execution import OperationContext
 from aware.sandbox import Sandbox
+from tests.objectives import RULES
 
 
 @pytest.mark.parametrize("failure", ["replace", 1, 2, 3, 4])
 def test_artifact_failure_and_retry(tmp_path, monkeypatch, failure):
-    journal = Journal(tmp_path / "db")
+    journal = Journal(tmp_path / "db", RULES)
     control = Control(journal, {}, 5)
     body = {"data": "YWJj"}
     sync = os.fsync

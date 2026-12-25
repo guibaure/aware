@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from aware.execution import Session, digest
+from aware.execution import Session, digest, require_same_inputs
 
 
 @dataclass(frozen=True)
@@ -56,23 +56,36 @@ class Artifacts:
             raise ValueError("Artifact mismatch")
         return data
 
-    def adopt(self, run: Session, ref: ArtifactRef) -> ArtifactRef:
-        """Give a rerun its own copy of an artifact of the run that it replaces.
+    def adopt(
+        self, run: Session, ref: ArtifactRef, depends: tuple[str, ...] | None = None
+    ) -> ArtifactRef:
+        """Give a run its own copy of an artifact of the run that it replaces.
 
-        Both runs share one manifest, so the content was produced under the same settings.
+        A rerun is an independent repetition: let it adopt inputs, never the reply of a model.
+
+        Args:
+            run: A rerun, or a run created by `Journal.fork`.
+            ref: The artifact of the replaced run.
+            depends: What the content depends on: "definition", "objective", "input" for the
+                input of a client, or names of settings. They must not have changed. Omit it
+                only if nothing has, as for a rerun.
 
         Raises:
             PermissionError: If `run` doesn't replace the owner of the artifact.
+            ValueError: If a dependency has changed or is unknown.
         """
+        copy = ArtifactRef(run.key, ref.sha256, ref.size)
+        fields = (copy.owner, copy.sha256, copy.size)
         with run.journal.transaction() as db:
-            if not db.execute(
-                "select 1 from lineage where run=? and predecessor=?", (run.key, ref.owner)
-            ).fetchone():
-                raise PermissionError("The artifact doesn't belong to the replaced run")
-        copy = self.put(run.key, self.read(ref.owner, ref))
+            require_same_inputs(db, run.key, ref.owner, depends)
+            adopted = db.execute(
+                "select 1 from artifacts where owner=? and sha=? and size=?", fields
+            ).fetchone()
+        data = self.read(ref.owner, ref)
+        if adopted:
+            return copy
+        # The bytes are durable before the reference is, and only the current owner copies them.
         with run.change("artifacts", "adopted:" + copy.sha256) as db:
-            db.execute(
-                "insert or ignore into artifacts values(?,?,?)",
-                (copy.owner, copy.sha256, copy.size),
-            )
+            self.put(run.key, data)
+            db.execute("insert or ignore into artifacts values(?,?,?)", fields)
         return copy

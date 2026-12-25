@@ -13,6 +13,7 @@ from typing import cast
 from aware import (
     ActionPolicy,
     Branch,
+    ObjectiveSpec,
     RunResult,
     RunStore,
     SQLiteBenchmarkStore,
@@ -144,6 +145,7 @@ def document_runner(store: RunStore) -> WorkflowRunner[DocumentState]:
             Step("publish", "publish"),
         ),
         "summarize",
+        ObjectiveSpec("publish-summary-v1", {"published_summary": "published-summary-v1"}),
     )
     definition = WorkflowDefinition(
         "document-review-v1",
@@ -158,6 +160,7 @@ def document_runner(store: RunStore) -> WorkflowRunner[DocumentState]:
             Step("reject", "reject"),
         ),
         "classify",
+        ObjectiveSpec("document-review-v1", {"decided": "decided-v1"}),
     )
     return WorkflowRunner(
         tools,
@@ -165,6 +168,12 @@ def document_runner(store: RunStore) -> WorkflowRunner[DocumentState]:
         definition=definition,
         policies={"publish": ActionPolicy.APPROVAL},
         max_steps=4,
+        rules={
+            "decided-v1": lambda state, observations: "disposition" in state,
+            "published-summary-v1": lambda state, observations: (
+                bool(state["summary"]) and state["disposition"] == "published"
+            ),
+        },
     )
 
 

@@ -9,8 +9,10 @@ import pytest
 
 from aware import ExecutionManifest, Journal, OperationResult
 from aware.config import resolve
+from aware.control import Workflow
 from aware.execution import OperationContext
 from aware.service import coordinator
+from tests.objectives import OBJECTIVE, RULES
 
 WORKER = "w" * 32
 CLIENT = "c" * 32
@@ -29,8 +31,8 @@ def post(address, path, body, token=CLIENT, code=200):
 
 
 def test_receipts_restart_and_roles(tmp_path):
-    journal = Journal(tmp_path / "db")
-    spec = ExecutionManifest("demo", *resolve({}, {}, tmp_path / "none"))
+    journal = Journal(tmp_path / "db", RULES)
+    spec = ExecutionManifest("demo", *resolve({}, {}, tmp_path / "none"), OBJECTIVE)
     run = journal.open("job", spec)
     claim = {"request_id": "take", "worker": "one"}
     with (
@@ -57,7 +59,7 @@ def test_receipts_restart_and_roles(tmp_path):
 
 
 def test_idempotent_client_and_artifact(tmp_path):
-    journal = Journal(tmp_path / "db")
+    journal = Journal(tmp_path / "db", RULES)
     calls = []
     done = Event()
 
@@ -74,7 +76,13 @@ def test_idempotent_client_and_artifact(tmp_path):
 
     def serve():
         return coordinator(
-            None, 3, 1, WORKER, journal=journal, client_token=CLIENT, workflows={"double-v1": flow}
+            None,
+            3,
+            1,
+            WORKER,
+            journal=journal,
+            client_token=CLIENT,
+            workflows={"double-v1": Workflow(OBJECTIVE, flow)},
         )
 
     with serve() as transport:
@@ -113,7 +121,7 @@ def test_a_client_settles_a_pending_child_and_reads_why_a_run_paused(tmp_path):
         def child(run):
             return run.perform("ask", inputs, lambda op: PendingOperation(op.attempt), int)
 
-        specs = (DelegationSpec("ask-v1", inputs, ("local",), BudgetGrant(0)),)
+        specs = (DelegationSpec("ask-v1", inputs, ("local",), BudgetGrant(0), OBJECTIVE),)
         try:
             return schedule(session, "g", specs, child).children[0].output
         finally:
@@ -132,9 +140,9 @@ def test_a_client_settles_a_pending_child_and_reads_why_a_run_paused(tmp_path):
         3,
         1,
         WORKER,
-        journal=Journal(tmp_path / "db"),
+        journal=Journal(tmp_path / "db", RULES),
         client_token=CLIENT,
-        workflows={"ask-v1": flow},
+        workflows={"ask-v1": Workflow(OBJECTIVE, flow)},
     ) as transport:
         address = transport.address
         post(
@@ -165,8 +173,8 @@ def test_a_client_settles_a_pending_child_and_reads_why_a_run_paused(tmp_path):
 def test_the_command_raises_a_limit_of_a_saved_run(tmp_path, monkeypatch, capsys):
     from aware.control import main
 
-    journal = Journal(tmp_path / "operations.sqlite3")
-    manifest = ExecutionManifest("v1", *resolve({"max_model_calls": 0}, {}, None))
+    journal = Journal(tmp_path / "operations.sqlite3", RULES)
+    manifest = ExecutionManifest("v1", *resolve({"max_model_calls": 0}, {}, None), OBJECTIVE)
 
     def ask():
         return journal.open("p", manifest).perform(
@@ -195,8 +203,8 @@ def test_the_command_raises_a_limit_of_a_saved_run(tmp_path, monkeypatch, capsys
 
 
 def test_a_replaced_attempt_is_never_assigned(tmp_path):
-    journal = Journal(tmp_path / "db")
-    run = journal.open("job", ExecutionManifest("demo", *resolve({}, {}, None)))
+    journal = Journal(tmp_path / "db", RULES)
+    run = journal.open("job", ExecutionManifest("demo", *resolve({}, {}, None), OBJECTIVE))
     with ThreadPoolExecutor(2) as pool:
         with coordinator(None, 30, 1, WORKER, journal=journal) as transport:
             first = pool.submit(run.perform, "ask", {}, transport, str)
@@ -212,8 +220,8 @@ def test_a_replaced_attempt_is_never_assigned(tmp_path):
 
 @pytest.mark.parametrize("action", ["cancel", "takeover"])
 def test_stale_owner_before_assignment(tmp_path, action):
-    journal = Journal(tmp_path / "db")
-    spec = ExecutionManifest("demo", *resolve({}, {}, tmp_path / "none"))
+    journal = Journal(tmp_path / "db", RULES)
+    spec = ExecutionManifest("demo", *resolve({}, {}, tmp_path / "none"), OBJECTIVE)
     run = journal.open("job", spec)
     op = OperationContext("job", "chat", "attempt", run.generation, {})
     with ThreadPoolExecutor(2) as pool:
@@ -232,7 +240,7 @@ def test_stale_owner_before_assignment(tmp_path, action):
 
 
 def test_disconnected_start_runs_once(tmp_path):
-    journal = Journal(tmp_path / "db")
+    journal = Journal(tmp_path / "db", RULES)
     started = Event()
     release = Event()
     calls = []
@@ -245,7 +253,13 @@ def test_disconnected_start_runs_once(tmp_path):
 
     command = {"request_id": "one", "run": "demo", "definition": "double", "input": 5}
     with coordinator(
-        None, 5, 1, WORKER, journal=journal, client_token=CLIENT, workflows={"double": flow}
+        None,
+        5,
+        1,
+        WORKER,
+        journal=journal,
+        client_token=CLIENT,
+        workflows={"double": Workflow(OBJECTIVE, flow)},
     ) as transport:
         conn = HTTPConnection(*transport.address, timeout=5)
         try:

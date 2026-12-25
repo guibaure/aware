@@ -45,7 +45,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.sdist]
 # Leave out the examples: their dataset has third-party licence terms.
-only-include = ["src", "tests/unit", "tests/integration", "CHANGELOG.md"]
+only-include = ["src", "tests/objectives.py", "tests/unit", "tests/integration", "CHANGELOG.md"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/aware"]
