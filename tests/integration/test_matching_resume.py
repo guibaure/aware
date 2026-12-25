@@ -237,3 +237,55 @@ def test_a_repeated_filter_keeps_its_log_wherever_the_run_stops(tmp_path):
     direct = flow.run({"a": "x", "b": "xx", "c": "xxx"}, "q").candidates
     for batch in (direct, resumed):
         assert [d.identity for d in batch.decisions] == ["a", "b", "c", "a", "b", "c"]
+
+
+RECORDS = {"p": "pear", "a": "apple", "f": "fig"}
+
+
+def lexical_run(tmp_path, record_text, *, model_stages=(), stages=None):
+    """Return a function that starts a run on batches, one step for each."""
+    flow = MatchingWorkflow.lexical(record_text=record_text)
+    for name, stage in (stages or {}).items():
+        flow = flow.then(name, stage)
+    spec = ExecutionManifest("v1", *resolve({}, {}, None), OBJECTIVE)
+    bindings = {
+        "catalogue": RECORDS,
+        "catalogue_revision": "1",
+        "external_effect": False,
+        "model_stages": model_stages,
+    }
+    _, tools, codec = compile_matching_workflow(flow, bindings, spec)
+    journal = Journal(tmp_path / "db", RULES)
+
+    def run(key, *batches):
+        session = journal.open(key, spec)
+        states = [
+            tools["match"].durable(codec.decode(codec.encode(batch)), str(i), session)
+            for i, batch in enumerate(batches)
+        ]
+        return session, [
+            [result.candidates.identities for result in state["results"]] for state in states
+        ]
+
+    return run
+
+
+@pytest.mark.parametrize("opaque", [True, False])
+def test_an_opaque_stage_is_one_call(tmp_path, opaque):
+    from aware.matching.transitions import model_call
+
+    sent = []
+
+    def ask():
+        sent.append("request")
+        return "reply"
+
+    def rank(ctx):
+        model_call("rank", {}, ask)
+        return ctx.current
+
+    stages = {"ranker": rank}
+    run = lexical_run(tmp_path, str, stages=stages, model_stages=("ranker",) if opaque else ())
+    session, _ = run("job", {"queries": ["pear"]})
+    assert sent == ["request"]
+    assert session.usage()["calls"] == session.context().used == 1

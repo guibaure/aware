@@ -26,8 +26,8 @@ _current: ContextVar[Scope | None] = ContextVar("matching_scope", default=None)
 
 
 @contextmanager
-def recording(scope: Scope) -> Iterator[None]:
-    """Restore the caller's context even when a nested component fails."""
+def recording(scope: Scope | None) -> Iterator[None]:
+    """Restore the caller's context even when a nested component fails. None records nothing."""
     token = _current.set(scope)
     try:
         yield
@@ -54,7 +54,12 @@ def checkpoint(name: str, invoke: Callable[..., T], *args: Any) -> T:
     path = scope.path + "/" + quote(name, safe="")
     with recording(replace(scope, path=path)):
         if name in scope.model_stages:
-            return model_call("invoke", {"identity": scope.identity}, lambda: invoke(*args))
+
+            def opaque() -> T:
+                with recording(None):  # Its own calls belong to this one.
+                    return invoke(*args)
+
+            return model_call("invoke", {"identity": scope.identity}, opaque)
         session = scope.session
         with session.journal.transaction() as db:
             row = db.execute(
