@@ -270,6 +270,54 @@ def lexical_run(tmp_path, record_text, *, model_stages=(), stages=None):
     return run
 
 
+def test_a_preparation_is_saved_once_by_catalogue_batch_and_view(tmp_path):
+    prepared = []
+
+    def text(record):
+        prepared.append(record)
+        return record
+
+    run = lexical_run(tmp_path, text)
+    fruit = {"queries": ["pear", "fig"]}
+    hidden = {"queries": ["fig"], "excluded_by_id": {"fig": ["p"]}}
+    _, first = run("first", fruit, fruit, {"queries": ["apple"]})
+    assert first == [[("p",), ("f",)], [("p",), ("f",)], [("a",)]]
+    assert prepared == ["pear", "apple", "fig"]
+    # Another run of the same workflow reuses the catalogue. A new view needs its own.
+    session, second = run("second", fruit, hidden)
+    assert second == [[("p",), ("f",)], [("f",)]]
+    assert prepared == ["pear", "apple", "fig", "apple", "fig"]
+    with session.journal.transaction() as db:
+        shared = db.execute("select path from matching_steps where run=''").fetchall()
+        runs = db.execute("select run from matching_steps where path like '%/catalogue'").fetchall()
+    # Two views of the catalogue, and three batches.
+    assert len(shared) == 5
+    assert sorted(run for (run,) in runs) == ["first"] * 3 + ["second"] * 2
+
+
+def test_a_preparation_that_asked_a_model_stays_in_its_run(tmp_path):
+    from aware.matching.transitions import model_call
+
+    asked = []
+
+    def describe(record):
+        def ask():
+            asked.append(record)
+            return record
+
+        return model_call("describe-" + record, record, ask)
+
+    run = lexical_run(tmp_path, describe)
+    fruit = {"queries": ["pear"]}
+    session, _ = run("first", fruit, fruit)
+    assert asked == ["pear", "apple", "fig"]
+    session.complete(None)
+    session.rerun("again")
+    again, _ = run("again", fruit)
+    assert asked == ["pear", "apple", "fig"] * 2
+    assert session.usage()["calls"] == again.usage()["calls"] == 3
+
+
 @pytest.mark.parametrize("opaque", [True, False])
 def test_an_opaque_stage_is_one_call(tmp_path, opaque):
     from aware.matching.transitions import model_call
