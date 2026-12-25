@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from aware import RunResult, WorkflowRunner
+from aware import RunResult, WorkflowRunner, assess
 from examples.math_results_pilot.pilot import DATA, Pilot, Row, load_pilot
 from examples.theorem_agent.agent import (
     APPROACHES,
+    OBJECTIVE,
     RESULTS,
+    RULES,
     Series,
     State,
     agent_tools,
     append_rows,
     make_runner,
+    qualify,
     read_rows,
 )
 from examples.theorem_agent.evaluate import held_out, summary
@@ -72,6 +76,11 @@ def run_series(
             "version": series.version,
             "date": datetime.now(UTC).date().isoformat(),
             **{key: result.state[key] for key in ("searches", "suggestions", "usage")},
+            "objective": asdict(OBJECTIVE),
+            "observations": [],
+            "decisions": [],
+            "qualifications": qualify(result.state["suggestions"], ()),
+            "acceptance": asdict(assess(OBJECTIVE, result.state, (), RULES)),
         }
         append_rows(file, [row])
         rows.append(row)
@@ -109,11 +118,25 @@ def main() -> None:
         action="store_true",
         help="repeat a call that was lost or gave an invalid reply",
     )
+    parser.add_argument(
+        "--dispute",
+        choices=("partial", "wait"),
+        default="partial",
+        help="with an open objection, deliver the rest or wait for a ruling",
+    )
+    parser.add_argument(
+        "--after", help="replace the runs of this series, such as team-0123456789abcdef"
+    )
+    parser.add_argument("--reason", default="", help="why --after replaces them")
     args = parser.parse_args()
     if unknown := set(args.approaches) - set(APPROACHES):
         parser.error(f"unknown approach {', '.join(sorted(unknown))}; choose among {names}")
     if not args.repetition.strip():
         parser.error("--repetition must not be empty")
+    if bool(args.after) != bool(args.reason.strip()):
+        parser.error("--after requires --reason, and the reverse")
+    if args.after and len(args.approaches) != 1:
+        parser.error("--after requires one approach")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     from examples.theorem_agent import durable
@@ -126,6 +149,8 @@ def main() -> None:
             or "team" in args.approaches
             or any(v != "default" for v in origins.values())
             or args.repetition != "1"
+            or args.dispute != "partial"
+            or args.after
         ):
             if "agent-with-decisions" in args.approaches:
                 parser.error("Use the review workflow for decisions")
@@ -138,6 +163,8 @@ def main() -> None:
                 args.review,
                 args.repetition,
                 args.retry_uncertain,
+                args.dispute,
+                (args.after, args.reason) if args.after else None,
             )
             return
         model, name = connect(settings())

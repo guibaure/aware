@@ -23,9 +23,11 @@ from aware.remote import command
 from aware.runtime import WorkflowRunner
 from aware.worker import work
 from examples.math_results_pilot.pilot import DATA, load_pilot
+from examples.theorem_agent import agent
 from examples.theorem_agent.agent import Series
 from examples.theorem_agent.durable import single, team
 from examples.theorem_agent.model import Placeholder
+from tests.objectives import OBJECTIVE, RULES
 
 
 class Interrupted(BaseException):
@@ -47,34 +49,40 @@ class InterruptedJournal(Journal):
                 raise Interrupted
 
 
-@pytest.mark.parametrize("approach", ["agent", "team"])
+@pytest.mark.parametrize("approach", ["agent", "team", "disputed team"])
 def test_every_commit_is_a_safe_place_to_stop(tmp_path, approach):
     pilot = load_pilot(DATA)
     options = {"arbiter": "model", "critic_model": "c", "researcher_model": "r"}
     settings, origins = resolve({**options, "supervisor": "audit"}, {}, None)
     settings["simulation"] = False
-    manifest = ExecutionManifest(approach, settings, origins)
+    manifest = ExecutionManifest(approach, settings, origins, agent.OBJECTIVE)
 
     def run(journal, calls):
         def execute(op):
             calls.append((op.run_id, op.location, op.attempt))
-            return OperationResult(Placeholder().chat(**op.inputs), {"prompt_tokens": 1})
+            raw = Placeholder().chat(**op.inputs)
+            if approach == "disputed team" and op.location == "critic":
+                first = json.loads(op.inputs["messages"][1]["content"])["suggestions"][0]["id"]
+                objection = {"id": first, "reason": "Missing hypothesis", "evidence": "x"}
+                raw["choices"][0]["message"]["content"] = json.dumps({"objections": [objection]})
+            return OperationResult(raw, {"prompt_tokens": 1})
 
         session = journal.open("p", manifest)
         session.retry_pending = True
         output = (
             team(pilot, "math-001", session, execute)
-            if approach == "team"
+            if approach != "agent"
             else single(pilot, "math-001", Series("agent", "placeholder"), session, execute)
         )
         session.complete(output, location="export")
         return output
 
-    whole = InterruptedJournal(tmp_path / "whole")
+    whole = InterruptedJournal(tmp_path / "whole", agent.RULES)
     expected = run(whole, [])
     assert whole.commits > 20
+    assert ("advice" in expected.get("resolution", {})) == (approach == "disputed team")
     for cut in range(1, whole.commits):
-        journal = InterruptedJournal(tmp_path / f"cut-{cut}")
+        journal = InterruptedJournal(tmp_path / f"cut-{cut}", agent.RULES)
         journal.stop_after = cut
         before, after = [], []
         with pytest.raises(Interrupted):
@@ -143,7 +151,7 @@ def test_matching_gives_the_same_results_wherever_it_stops(tmp_path, monkeypatch
     records = {"a": "bike", "b": "bicycle", "c": "soup"}
     hidden = {"nothing": list(records)} if "nothing" in outcomes else {}
     state = {"queries": list(outcomes), "excluded_by_id": hidden}
-    manifest = ExecutionManifest("v1", *resolve({"max_steps": 100}, {}, None))
+    manifest = ExecutionManifest("v1", *resolve({"max_steps": 100}, {}, None), OBJECTIVE)
 
     def workflow(folder):
         client = FixedModel("http://localhost/v1", "")
@@ -179,7 +187,7 @@ def test_matching_gives_the_same_results_wherever_it_stops(tmp_path, monkeypatch
     direct = flow.run_batch(records, **state)
     assert [result.outcome for result in direct] == list(outcomes.values())
     flow, durable = workflow(tmp_path / "whole")
-    whole = InterruptedJournal(tmp_path / "whole" / "db")
+    whole = InterruptedJournal(tmp_path / "whole" / "db", RULES)
     results, usage = resume(whole, flow)
     assert tuple(results) == direct and durable == calls
     # Even an unreadable reply keeps its usage.
@@ -190,7 +198,7 @@ def test_matching_gives_the_same_results_wherever_it_stops(tmp_path, monkeypatch
     }
     for cut in range(1, whole.commits):
         flow, seen = workflow(tmp_path / f"cut-{cut}")
-        journal = InterruptedJournal(tmp_path / f"cut-{cut}" / "db")
+        journal = InterruptedJournal(tmp_path / f"cut-{cut}" / "db", RULES)
         journal.stop_after = cut
         with pytest.raises(Interrupted):
             resume(journal, flow)
@@ -203,6 +211,8 @@ COORDINATOR = """
 import sys, time
 from pathlib import Path
 from aware import Journal
+from aware.control import Workflow
+from tests.objectives import OBJECTIVE, RULES
 from aware.service import coordinator
 
 def flow(session, inputs, execute):
@@ -210,8 +220,8 @@ def flow(session, inputs, execute):
     return session.perform("ask", inputs, slow, lambda raw: raw["x"], model=True)
 
 with coordinator(None, 60, 1, "w" * 32, ("127.0.0.1", int(sys.argv[2])),
-                 journal=Journal(Path(sys.argv[1])), client_token="c" * 32,
-                 workflows={"ask-v1": flow}):
+                 journal=Journal(Path(sys.argv[1]), RULES), client_token="c" * 32,
+                 workflows={"ask-v1": Workflow(OBJECTIVE, flow)}):
     print("ready", flush=True)
     time.sleep(60)
 """
@@ -271,10 +281,10 @@ def test_a_killed_coordinator_still_receives_the_reply(tmp_path, monkeypatch):
 def test_two_owners_cannot_reserve_the_same_balance(tmp_path):
     from aware.agents import BudgetGrant, DelegationSpec, delegate
 
-    journal = Journal(tmp_path / "db")
-    manifest = ExecutionManifest("v1", *resolve({"max_model_calls": 2}, {}, None))
+    journal = Journal(tmp_path / "db", RULES)
+    manifest = ExecutionManifest("v1", *resolve({"max_model_calls": 2}, {}, None), OBJECTIVE)
     revision = journal.open("p", manifest).revision
-    specs = (DelegationSpec("t", {}, ("model",), BudgetGrant(2)),)
+    specs = (DelegationSpec("t", {}, ("model",), BudgetGrant(2), OBJECTIVE),)
 
     def reserve(group):
         session = journal.open("p", manifest)
@@ -294,8 +304,8 @@ def test_two_owners_cannot_reserve_the_same_balance(tmp_path):
 
 
 def test_an_invalid_reply_is_replaced_only_on_request(tmp_path):
-    journal = Journal(tmp_path / "db")
-    manifest = ExecutionManifest("v1", *resolve({"max_attempts": 2}, {}, None))
+    journal = Journal(tmp_path / "db", RULES)
+    manifest = ExecutionManifest("v1", *resolve({"max_attempts": 2}, {}, None), OBJECTIVE)
     replies = iter(["not JSON", '{"x": 1}'])
     calls = []
 
@@ -326,7 +336,7 @@ def test_the_agent_can_replace_a_malformed_reply(tmp_path, malformed):
     pilot = load_pilot(DATA)
     settings, origins = resolve({}, {}, None)
     settings["simulation"] = False
-    journal = Journal(tmp_path / "db")
+    journal = Journal(tmp_path / "db", RULES)
     replies = [malformed]
 
     def execute(op):
@@ -335,7 +345,7 @@ def test_the_agent_can_replace_a_malformed_reply(tmp_path, malformed):
         )
 
     def run(retry):
-        session = journal.open("p", ExecutionManifest("agent", settings, origins))
+        session = journal.open("p", ExecutionManifest("agent", settings, origins, OBJECTIVE))
         session.retry_pending = retry
         return single(pilot, "math-001", Series("agent", "placeholder"), session, execute)
 

@@ -20,6 +20,7 @@ from aware.execution import Journal, digest
 from aware.matching import PipelineOutcome
 from aware.matching.catalogue import SQLiteCatalogue
 from aware.matching.model_api import model_workflow
+from aware.objectives import Acceptance, ObjectiveSpec, Observation, assess
 from aware.storage import SQLiteBenchmarkStore
 from examples.math_results_pilot.pilot import DATA, Pilot, Row, load_pilot, pipeline
 from examples.math_results_pilot.run_benchmark import (
@@ -30,7 +31,7 @@ from examples.math_results_pilot.run_benchmark import (
     MODEL_REVISION,
     CountingClient,
 )
-from examples.theorem_agent.agent import APPROACHES, RESULTS, find, read_rows
+from examples.theorem_agent.agent import APPROACHES, RESULTS, RULES, find, read_rows
 
 RANKS = (1, 5, 10)
 METRICS = tuple(f"{letter}@{k}" for letter in "PR" for k in RANKS)
@@ -203,6 +204,12 @@ def report(pilot: Pilot, folder: Path = RESULTS, theorems: Collection[str] | Non
     return table(lines) + (f"\n\n{reviewed(decisions, references)}" if decisions else "")
 
 
+def acceptance(row: Row) -> Acceptance:
+    """Judge an exported run again with the current rules, without calling a model."""
+    observations = tuple(Observation(**item) for item in row["observations"])
+    return assess(ObjectiveSpec(**row["objective"]), row, observations, RULES)
+
+
 def summary(pilot: Pilot, folder: Path = RESULTS) -> str:
     """Return the comparison on every theorem, then on the held-out ones."""
     held = held_out(pilot)
@@ -259,6 +266,7 @@ def main() -> None:
                     "repetition": repetition,
                     "simulation": row["simulation"],
                     "metrics": metrics,
+                    "acceptance": acceptance(row).verdict,
                     "usage": row["usage"],
                 }
             )

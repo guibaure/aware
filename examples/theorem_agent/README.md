@@ -138,7 +138,9 @@ Beside each suggestion, the review page shows the model's reason, a quote of the
 | The declaration holds the second quote, word for word. | False evidence. |
 | The declaration comes from the theorem's version of the library. | A twin from the other version, which no proof here cites. Only the first versions suggest one. |
 
-The rules inform the reviewer and remove nothing. The page shows what the known proof cites only once you have saved, so that the answer does not sway you. It then lists what the model missed.
+The first three decide whether a suggestion is `accepted` or `refused`, and each saved run records that status beside the suggestion. The last one only informs. In the `team` approach, a critic's objection leaves a suggestion `disputed` until a person [rules on it](../../docs/durable-execution.md#settle-an-objection).
+
+The rules remove nothing. The page shows what the known proof cites only once you have saved, so that the answer does not sway you. It then lists what the model missed.
 
 ## Learn from the decisions
 
@@ -159,7 +161,9 @@ Each run is a [workflow with checkpoints](../../docs/architecture.md#run-lifecyc
 | Path | Contents |
 | --- | --- |
 | `model.py` | The settings of `.env`, and the placeholder. |
-| `agent.py` | The instructions, the tools, the rules, and the workflow that ends in a review. |
+| `agent.py` | The instructions, the tools, the rules, the objective, the policy, and the workflow that ends in a review. |
 | `run.py` | Runs the approaches that need a model. |
+| `durable.py` | Runs them on the operation journal, alone or as a team. |
+| `rule.py` | Records a person's ruling on an objection. |
 | `evaluate.py` | Prints the comparison. |
 | `review.py`, `review.html` | The review page. It runs on your machine only. |
