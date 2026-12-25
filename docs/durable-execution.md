@@ -269,7 +269,8 @@ again once its context has changed. `decision_history` returns every decision wi
 The constraints are checked again just before the reserved work starts. If one now refuses it,
 because of a new observation for example, nothing is sent and `StaleDecisionError` is raised. Call
 `decide` again with the same location: it withdraws that work and saves a new decision. A new
-group of children then needs another name.
+group of children then needs another name. A withdrawn operation can't start until another
+decision reserves it.
 
 Add `deadline`, in seconds since the epoch, to the settings of the manifest. After it, no decision
 can start work and no model call can be sent, but the run can still save a decision to stop and
@@ -311,7 +312,8 @@ An opaque component is one checkpoint. List it in `model_stages` if it makes one
 billable call per invocation.
 
 A prepared catalogue or batch is saved once in the journal. Every query and run with the same
-workflow, records and exclusions reuses it. If a model contributed to it, only its own run does.
+workflow, records and exclusions reuses it. A preparation that asks a model, or whose catalogue
+isn't JSON, stays in its own run.
 
 With the same model replies, a resumed run gives the same results as a direct one,
 including rejections, abstentions and errors. The semantic stage saves the list of

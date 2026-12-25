@@ -92,7 +92,9 @@ All notable changes are recorded here. The format follows
 - `Artifacts.adopt` accepts the artifacts of the children of the replaced run. It refuses a rerun an
   artifact that the reply of a model refers to.
 - Theorem agent example: every command uses the operation journal, in `results/` unless
-  `--state-dir` names another folder. `runs.sqlite3` is no longer read.
+  `--state-dir` names another folder. `runs.sqlite3` is no longer read. The identity of a run has
+  changed too: a repeated command doesn't find the runs of an earlier version and calls the model
+  again. Finish them with that version first.
 - Cancelling a run returns the calls that its children never sent. It used to keep them reserved.
 - Python 3.11 is the oldest supported version. Python 3.10 reached its end of life in
   October 2026.
