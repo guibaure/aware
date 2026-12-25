@@ -1,5 +1,7 @@
 """Failures, cancellation, resolution and audited changes in a group of children."""
 
+from dataclasses import replace
+
 import pytest
 
 from aware import (
@@ -202,3 +204,22 @@ def test_a_closed_child_has_no_pending_operation(tmp_path):
         pending = Control(journal, {}, 5).status(db, "p")["pending"]
     # Only the child that is still open can be reconciled.
     assert [item["run"] for item in pending] == [delegate(parent, "g", SPECS)[1]]
+
+
+def test_a_child_receives_nothing_that_was_not_transmitted(tmp_path):
+    journal, manifest, _ = start(tmp_path)
+    private = {**manifest.settings, "private_note": "for the parent", "deadline": 4e9}
+    parent = journal.open("q", replace(manifest, settings=private))
+    seen = []
+
+    def run(child):
+        seen.append(child.settings)
+        grandchild = (DelegationSpec("leaf-v1", "leaf", ("model",), BudgetGrant(0), OBJECTIVE),)
+        schedule(child, "nested", grandchild, lambda leaf: seen.append(leaf.settings))
+
+    schedule(parent, "g", SPECS, run)
+    assert [settings["context"] for settings in seen] == [0, "leaf", 1, "leaf"]
+    for settings in seen:
+        assert "private_note" not in settings
+        assert settings["deadline"] == 4e9
+        assert settings["timeout"] == manifest.settings["timeout"]

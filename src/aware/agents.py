@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from aware.config import DEFAULTS
 from aware.contracts import WorkflowTool
 from aware.execution import (
     INHERITED,
@@ -31,6 +32,8 @@ class BudgetGrant:
 
 
 Contracts = Mapping[str, Callable[[Any], Any]]
+# What a child receives without being told. The application passes anything else as an input.
+SHARED = (*DEFAULTS, "deadline")
 
 
 @dataclass(frozen=True)
@@ -39,7 +42,8 @@ class DelegationSpec:
 
     Attributes:
         target: Versioned name of the child's role or definition.
-        inputs: The only context that the child receives.
+        inputs: The only context that the child receives. It inherits the execution options of its
+            parent and its deadline, but no other setting.
         capabilities: What its operations may use: "model", "local" or both.
         budget: The calls reserved for it.
         objective: What it must achieve. It inherits the constraints of its parent.
@@ -171,7 +175,7 @@ def prepare(parent: Session, group: str, specs: tuple[DelegationSpec, ...]) -> d
             raise ValueError("Invalid grant")
         spec.objective.require(parent.journal.rules)
         settings = {
-            **{k: v for k, v in config.items() if k not in ("context", "output_contract")},
+            **{k: v for k, v in config.items() if k in SHARED},
             "max_model_calls": spec.budget.calls,
             "max_depth": config["max_depth"] - 1,
             "capabilities": spec.capabilities,
