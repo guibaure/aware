@@ -676,7 +676,7 @@ def test_review_and_learning_use_the_journal(pilot, command, tmp_path):
 
 
 def test_published_runs_and_shared_decisions(pilot, command, tmp_path, monkeypatch):
-    source = next((RESULTS / "runs").glob("*.jsonl"))
+    source = RESULTS / "runs/rerank-gpt-6-luna-dd07163c.jsonl"
     file = tmp_path / "runs" / source.name
     file.parent.mkdir()
     shutil.copyfile(source, file)
