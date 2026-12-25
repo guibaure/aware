@@ -13,11 +13,14 @@ SOURCE = r"""
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 int main(void) {
     int mode = getchar();
     if (mode == '1') {for (;;) putchar('x');}
     if (mode == '2') {for (;;) {}}
+    if (mode == '3') {for (;;) memset(malloc(1 << 20), 1, 1 << 20);}
+    if (mode == '4') {for (;;) if (fork() == 0) pause();}
     if (getenv("HOST_SECRET") || !access("/etc/passwd",F_OK)
         || !access("/var/run/docker.sock", F_OK) || !access("/tool",W_OK)) return 3;
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -51,5 +54,6 @@ def test_isolated_tool(monkeypatch, tmp_path):
     assert run(0).raw is True
     with pytest.raises(ValueError, match="Output limit"):
         run(1)
-    with pytest.raises(RuntimeError, match="timed out"):
-        run(2)
+    for mode in (2, 3, 4):
+        with pytest.raises(RuntimeError, match="failed or timed out"):
+            run(mode)

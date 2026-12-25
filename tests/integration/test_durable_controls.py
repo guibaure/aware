@@ -1,11 +1,15 @@
+import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
 from threading import Barrier
 
 import pytest
 
 from aware import ExecutionManifest, Journal, OperationResult
 from aware.config import resolve
+from aware.control import Control
+from aware.execution import digest
 
 
 def manifest(path, **options):
@@ -81,6 +85,25 @@ def test_policy_change_and_rerun(tmp_path):
             "select predecessor from lineage where run='replacement'"
         ).fetchone() == ("job",)
         assert con.execute("select reason from policy_changes").fetchone() == ("approved",)
+
+
+def test_only_the_rerun_adopts_an_artifact(tmp_path):
+    journal = Journal(tmp_path / "db")
+    control = Control(journal, {}, 5)
+    run = journal.open("job", manifest(tmp_path))
+    ref = control.artifacts.put("job", b"proof")
+    run.complete(1)
+    rerun = run.rerun("again")
+    with pytest.raises(PermissionError):
+        control.artifacts.adopt(journal.open("other", manifest(tmp_path)), ref)
+    copy = control.artifacts.adopt(rerun, ref)
+    with journal.transaction() as db:
+        saved = control.artifact(db, "/artifacts/read", "again", {"ref": asdict(copy)})
+    assert base64.b64decode(saved["data"]) == b"proof"
+    assert control.artifacts.read("job", ref) == b"proof"
+    (tmp_path / "artifacts" / digest("job") / ref.sha256).write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="mismatch"):
+        control.artifacts.adopt(rerun, ref)
 
 
 def test_atomic_transition_and_pending(tmp_path):
@@ -201,6 +224,16 @@ def test_meta_prompt_revalidate_and_specialise(tmp_path):
             journal.open("root", spec), "generate", identity, invoke, {"name": name}
         )
         assert json.loads(prompt.messages)[0]["content"] == f"Hello {name}"
+    for changed in (
+        replace(identity, prompt=replace(identity.prompt, schema='{"type":"object"}')),
+        replace(identity, model="other"),
+        replace(identity, revision="r2"),
+        replace(identity, parameters='{"temperature":0}'),
+    ):
+        with pytest.raises(ValueError, match="Operation input changed"):
+            generate_prompt(
+                journal.open("root", spec), "generate", changed, invoke, {"name": "Ari"}
+            )
     assert len(calls) == 1
 
 

@@ -1,6 +1,7 @@
 """Optional Linux gVisor executor for a trusted, operator-provisioned tool image."""
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -113,10 +114,20 @@ class Sandbox:
                                 stop()
                     return OperationResult(json.loads(data), {})
                 finally:
-                    subprocess.run(  # noqa: S603
-                        [*cmd, "delete", "--force", name],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5,
-                        env={},
-                    )
+                    try:
+                        subprocess.run(  # noqa: S603
+                            [*cmd, "delete", "--force", name],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                            env={},
+                        )
+                    finally:
+                        # A privileged runsc can leave a mount blocking folder removal.
+                        mount = bundle / "state" / "null-netns"
+                        if os.path.ismount(mount):
+                            subprocess.run(  # noqa: S603
+                                ["umount", str(mount)],  # noqa: S607
+                                check=True,
+                                timeout=5,
+                            )
