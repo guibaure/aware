@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Literal, cast
 
 from aware.matching.contracts import (
@@ -23,6 +24,16 @@ Method = Literal["overlap", "idf_cosine"]
 Terms = frozenset[str]
 
 
+@dataclass(frozen=True)
+class _LexicalFeatures:
+    docs: dict[str, Terms]
+    weights: dict[str, float]
+    masses: dict[str, float]
+
+    def mass(self, terms: Terms) -> float:
+        return math.fsum(self.weights.get(t, 1.0) for t in terms)
+
+
 def lexical_pipeline(
     *,
     tokenize: Callable[[str], Iterable[str]],
@@ -32,6 +43,7 @@ def lexical_pipeline(
     method: Method,
     top_k: int,
     record_text: Callable[[object], str] | None = None,
+    include_zero: bool = True,
 ) -> Pipeline:
     """Build a pipeline that ranks texts by the terms they share with a query.
 
@@ -47,6 +59,7 @@ def lexical_pipeline(
             and corrects for the number of terms in each text.
         top_k: Number of candidates to return.
         record_text: Returns the text of a record. By default, the records are texts.
+        include_zero: Keep records that share no term with the query.
 
     Returns:
         The pipeline. Its candidates carry a `similarity` score.
@@ -61,20 +74,18 @@ def lexical_pipeline(
     def record_terms(record: object) -> Terms:
         return frozenset(tokenize(record_text(record) if record_text else cast(str, record)))
 
-    class Index:
-        def __init__(self, records: Mapping[str, object]):
-            self.docs = {k: record_terms(v) for k, v in records.items()}
-            self.weights: dict[str, float] = {}
-            self.masses: dict[str, float] = {}
-            if method == "idf_cosine":
-                counts = Counter(t for doc in self.docs.values() for t in doc)
-                self.weights = {
-                    t: (1 + math.log((1 + len(records)) / (1 + n))) ** 2 for t, n in counts.items()
-                }
-                self.masses = {k: self.mass(doc) for k, doc in self.docs.items()}
-
-        def mass(self, terms: Terms) -> float:
-            return math.fsum(self.weights.get(t, 1.0) for t in terms)
+    def prepare(records: Mapping[str, object]) -> _LexicalFeatures:
+        docs = {k: record_terms(v) for k, v in records.items()}
+        weights: dict[str, float] = {}
+        if method == "idf_cosine":
+            counts = Counter(t for doc in docs.values() for t in doc)
+            weights = {
+                t: (1 + math.log((1 + len(records)) / (1 + n))) ** 2 for t, n in counts.items()
+            }
+        features = _LexicalFeatures(docs, weights, {})
+        if weights:
+            features.masses.update({k: features.mass(doc) for k, doc in docs.items()})
+        return features
 
     class Retriever:
         requirements = ComponentRequirements(catalogue=(req,), query=(req,))
@@ -82,12 +93,14 @@ def lexical_pipeline(
         def retrieve(
             self, query: PreparedQueryContext, catalogue: PreparedCatalogueContext
         ) -> CandidateBatch:
-            index = cast(Index, catalogue.representation(req))
+            index = cast(_LexicalFeatures, catalogue.representation(req))
             terms = cast(Terms, query.representation(req))
             norm = index.mass(terms) if method == "idf_cosine" else 0
             scores = {}
             for key, doc in index.docs.items():
                 shared = terms & doc
+                if not shared and not include_zero:
+                    continue
                 score = float(len(shared))
                 if shared and method == "idf_cosine":
                     score = index.mass(shared) / math.sqrt(norm * index.masses[key])
@@ -101,7 +114,7 @@ def lexical_pipeline(
         (
             RepresentationBuilder(
                 req,
-                catalogue=lambda _, ctx: Index(ctx.records),
+                catalogue=lambda _, ctx: prepare(ctx.records),
                 query=lambda ctx, _: frozenset(tokenize(cast(str, ctx.source))),
             ),
         ),

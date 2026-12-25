@@ -6,6 +6,7 @@ The page runs on this machine only. Saving a review resumes the run that waits f
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from functools import partial
@@ -18,6 +19,7 @@ from threading import Lock
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
+from aware.execution import Journal, encode
 from examples.math_results_pilot.pilot import DATA, Pilot, Row, load_pilot
 from examples.theorem_agent.agent import APPROACHES, RESULTS, make_runner, read_rows
 from examples.theorem_agent.model import PLACEHOLDER
@@ -55,14 +57,45 @@ class Reviews:
         self.reviewer = reviewer
         self.role = role
         self.lock = Lock()
+        path = folder.parent / "operations.sqlite3"
+        self.journal = (
+            Journal(path) if path.is_file() and folder.name in ("model", "placeholder") else None
+        )
 
     def runs(self) -> dict[str, Row]:
+        if self.journal:
+            with self.journal.transaction() as db:
+                rows = db.execute(
+                    "select output from operations where location='export' and output is not null"
+                )
+                return {
+                    row["run_id"]: row
+                    for row in (json.loads(item[0]) for item in rows)
+                    if row["review"] == "manual"
+                    and row["simulation"] == (self.folder.name == "placeholder")
+                }
         files = sorted((self.folder / "runs").glob("*.jsonl"))
-        return {row["run_id"]: row for file in files for row in read_rows(file)}
+        return {
+            row["run_id"]: row
+            for file in files
+            for row in read_rows(file)
+            if row.get("review") != "off"
+        }
 
     def decisions(self) -> dict[str, dict[str, Row]]:
         """Return the saved decisions, by run and then by declaration."""
         saved: dict[str, dict[str, Row]] = {}
+        if self.journal:
+            keys = self.runs()
+            with self.journal.transaction() as db:
+                if not db.execute(
+                    "select 1 from sqlite_master where type='table' and name='reviews'"
+                ).fetchone():
+                    return saved
+                for key, items in db.execute("select run,rows from reviews"):
+                    if key in keys:
+                        saved[key] = {item["result_id"]: item for item in json.loads(items)}
+            return saved
         for row in read_rows(self.folder / "decisions.jsonl"):
             saved.setdefault(row["run_id"], {})[row["result_id"]] = row
         return saved
@@ -87,6 +120,39 @@ class Reviews:
                 }
             )
         key = run["run_id"]
+        if run.get("review") == "off":
+            raise ValueError("Review disabled")
+        if "simulation" in run:
+            journal = self.journal
+            if journal is None or key not in self.runs():
+                raise ValueError("Missing review run")
+            with journal.transaction() as db:
+                db.execute("create table if not exists reviews(run text primary key,rows text)")
+                stored = db.execute(
+                    "select output from operations where run=? and location='export'", (key,)
+                ).fetchone()
+                if not stored or json.loads(stored[0]) != run:
+                    raise ValueError("Run mismatch")
+                if not db.execute(
+                    "insert or ignore into reviews values(?,?)", (key, encode(decisions))
+                ).rowcount:
+                    raise ValueError("Already reviewed")
+            keys = self.runs()
+            with journal.transaction() as db:
+                rows = db.execute("select rows from reviews order by run")
+                path = self.folder / "decisions.jsonl"
+                temp = path.with_suffix(".tmp")
+                temp.write_text(
+                    "".join(
+                        encode(item) + "\n"
+                        for row in rows
+                        for item in json.loads(row[0])
+                        if item["run_id"] in keys
+                    ),
+                    encoding="utf8",
+                )
+                temp.replace(path)
+            return
         runner = make_runner(self.folder)
         with self.lock:
             if key in self.decisions():
@@ -323,8 +389,12 @@ def main() -> None:
     parser.add_argument("--reviewer", required=True, help="name to save with your decisions")
     parser.add_argument("--role", choices=ROLES, required=True)
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
     folder = RESULTS if any((RESULTS / "runs").glob("*.jsonl")) else RESULTS / PLACEHOLDER
+    if args.state_dir:
+        folder = args.state_dir / ("placeholder" if args.offline else "model")
     reviews = Reviews(load_pilot(DATA), folder, args.reviewer, args.role)
     with make_server(reviews, args.port) as server:
         print(f"Open http://127.0.0.1:{args.port} in your browser. Press Ctrl-C to stop.")

@@ -43,7 +43,7 @@ jobs:
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
-      - run: uv sync --locked
+      - run: uv sync --locked --extra service
       - run: uv run pytest --cov
 
   build:

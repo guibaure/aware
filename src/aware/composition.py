@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Generic, cast
 
 from aware.contracts import Branch, State, Step, Subworkflow, WorkflowDefinition
+from aware.objectives import ObjectiveSpec
 
 
 @dataclass(frozen=True)
@@ -33,10 +34,14 @@ class CompiledWorkflow(Generic[State]):
     Attributes:
         start: Qualified name of the first step.
         steps: Every step and branch, with qualified transitions.
+        objectives: The objective that each step or branch inherits, by qualified name.
+        nested: The objective of each subworkflow, by qualified name.
     """
 
     start: str
     steps: tuple[Step | CompiledBranch[State], ...]
+    objectives: Mapping[str, ObjectiveSpec]
+    nested: Mapping[str, ObjectiveSpec]
 
 
 def compile_workflow(
@@ -58,9 +63,12 @@ def compile_workflow(
     names: set[str] = set()
     entries: dict[str, str] = {}
     steps: list[Step | CompiledBranch[State]] = []
+    objectives: dict[str, ObjectiveSpec] = {}
+    nested: dict[str, ObjectiveSpec] = {}
 
     def expand(
         workflow: WorkflowDefinition[State],
+        objective: ObjectiveSpec,
         prefix: str,
         exit_step: str | None,
         ancestors: tuple[int, ...],
@@ -74,6 +82,8 @@ def compile_workflow(
             if name in names:
                 raise ValueError(f"compiled step name collision: {name!r}")
             names.add(name)
+            if not isinstance(step, Subworkflow):
+                objectives[name] = objective
         for step in workflow.steps:
             name = prefix + step.name
             if isinstance(step, Branch):
@@ -89,13 +99,14 @@ def compile_workflow(
             next_step = prefix + step.next_step if step.next_step is not None else exit_step
             if isinstance(step, Subworkflow):
                 entries[name] = name + "/" + step.definition.start
-                expand(step.definition, name + "/", next_step, ancestors)
+                nested[name] = step.definition.objective.within(objective)
+                expand(step.definition, nested[name], name + "/", next_step, ancestors)
             else:
                 if step.tool not in tools:
                     raise ValueError(f"unknown declarative tool {step.tool!r} at {name!r}")
                 steps.append(Step(name, step.tool, next_step))
 
-    expand(definition, "", None, ())
+    expand(definition, definition.objective, "", None, ())
 
     def destination(name: str | None) -> str | None:
         while name in entries:
@@ -115,4 +126,4 @@ def compile_workflow(
         )
         for step in steps
     )
-    return CompiledWorkflow(required(definition.start), compiled)
+    return CompiledWorkflow(required(definition.start), compiled, objectives, nested)

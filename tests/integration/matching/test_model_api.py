@@ -1,6 +1,8 @@
 import json
+import re
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from threading import Thread
 
 import pytest
@@ -243,6 +245,26 @@ def test_model_stages_project_queries_and_records(endpoint):
     assert prompt == {"query": "bike", "documents": ["bike", "cycle"]}
 
 
+def test_quick_start_sends_only_the_text_of_the_records(endpoint, monkeypatch):
+    client, calls = endpoint
+    monkeypatch.setenv("EMBEDDING_BASE_URL", client.base_url)
+    monkeypatch.setenv("CHAT_BASE_URL", client.base_url)
+    guide = Path(__file__).parents[3] / "docs" / "matching-quickstart.md"
+    blocks = re.findall(r"```python\n(.*?)```", guide.read_text(encoding="utf8"), re.DOTALL)
+    (example,) = (block for block in blocks if "ModelAPI" in block)
+    names = {}
+    # The code comes from this repository's own guide.
+    exec(example.replace('"chat-model"', '"rank"'), names)  # noqa: S102
+    records = {
+        "a": {"description": "bike", "language": "en", "owner": "private"},
+        "b": {"description": "bike tools", "language": "en", "owner": "private"},
+        "c": {"description": "bike", "language": "fr", "owner": "private"},
+    }
+    assert names["flow"].search(records, {"text": "bike", "language": "en"}) == ("b", "a")
+    assert len(calls) == 2
+    assert "private" not in str(calls)
+
+
 @pytest.mark.parametrize("name", ["query_id", "query_text"])
 def test_initial_pipeline_already_reads_the_query(endpoint, name):
     client, _ = endpoint
@@ -256,3 +278,56 @@ def test_initial_pipeline_already_reads_the_query(endpoint, name):
     )
     with pytest.raises(ValueError, match="initial pipeline"):
         model_workflow(client, embedding_model="embed", initial=initial, **{name: str})
+
+
+def test_local_embeddings_and_a_bounded_independent_chat_provider(endpoint):
+    client, calls = endpoint
+    chat = ModelAPI(client.base_url, "chat-only")
+    records = {"a": "bike", "b": "bike repair", "c": "bike parts", "d": "hidden"}
+    flow = model_workflow(
+        client,
+        embedding_model="embed",
+        ranking_client=chat,
+        ranking_model="rank",
+        rerank_limit=2,
+        pool_size=3,
+    )
+    for _ in range(2):
+        result = flow.run(records, "bike", excluded=["d"])
+        stages = {s.path: s.candidate_ids for s in result.stage_snapshots}
+        first, second, third = stages["retrieval.hybrid"]
+        assert result.candidates.identities == (second, first, third)
+        prompt = json.loads(calls[-1][2]["messages"][1]["content"])
+        assert prompt["documents"] == [records[first], records[second]]
+    assert [auth for path, auth, body in calls] == [
+        "Bearer dummy",
+        "Bearer chat-only",
+        "Bearer chat-only",
+    ]
+    assert "hidden" not in str(calls)
+
+
+def test_semantic_stage_reuses_the_default_cache_across_workflows(endpoint):
+    client, calls = endpoint
+    flow = MatchingWorkflow.lexical().then("vectors", client.semantic("embed"))
+    records = {"a": "bike", "b": "soup"}
+    assert flow.search(records, "ride") == ("a", "b")
+    assert model_workflow(client, embedding_model="embed").search(records, "ride")
+    assert len(calls) == 1
+
+
+def test_reject_incomplete_ranking_settings(endpoint):
+    client, calls = endpoint
+    with pytest.raises(ValueError, match="ranking_model"):
+        model_workflow(client, embedding_model="embed", rerank_limit=1)
+    with pytest.raises(ValueError, match="limit"):
+        client.reranker("rank", limit=0)
+    assert not calls
+
+
+def test_error_details_redact_the_api_key(endpoint, monkeypatch):
+    client, _ = endpoint
+    monkeypatch.setattr(BaseHTTPRequestHandler, "error_message_format", "Unauthorised dummy")
+    with pytest.raises(RuntimeError, match="HTTP 429") as error:
+        client.chat("error", [])
+    assert "dummy" not in str(error.value)

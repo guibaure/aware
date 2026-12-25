@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
+from aware.config import read_env
 from aware.matching.model_api import ModelAPI
 from examples.math_results_pilot.pilot import symbols
 
@@ -35,6 +36,8 @@ class Placeholder:
     ) -> dict[str, Any]:
         theorem = json.loads(str(messages[1]["content"]))["theorem"]
         given = json.loads(str(messages[-1]["content"]))
+        if given.get("role") == "critic":
+            return {"choices": [{"message": {"content": json.dumps({"objections": []})}}]}
         shown = given.get("candidates") or given.get("results")
         reply = (
             {"submit": [_suggestion(theorem, row) for row in shown[:10]]}
@@ -58,16 +61,11 @@ def _suggestion(theorem: str, row: Mapping[str, str]) -> dict[str, str]:
 
 def settings(file: Path = ENV_FILE) -> dict[str, str]:
     """Read the settings from the environment, or else from the file."""
-    found = {}
-    if file.is_file():
-        for line in file.read_text(encoding="utf-8-sig").splitlines():
-            name, equals, value = line.partition("=")
-            if equals and not name.lstrip().startswith("#"):
-                found[name.strip()] = value.split(" #")[0].strip().strip("\"'")
-    return {name: os.environ.get(name) or found.get(name, "") for name in SETTINGS}
+    found = read_env(file)
+    return {name: os.environ.get(name, found.get(name, "")).strip() for name in SETTINGS}
 
 
-def connect(chosen: Mapping[str, str]) -> tuple[ChatModel, str]:
+def connect(chosen: Mapping[str, str], *, timeout: int = 600) -> tuple[ChatModel, str]:
     """Return the model that the settings name, or the placeholder when they are all empty."""
     if not any(chosen.values()):
         return Placeholder(), PLACEHOLDER
@@ -77,5 +75,5 @@ def connect(chosen: Mapping[str, str]) -> tuple[ChatModel, str]:
     ]
     if missing:
         raise ValueError(f"Set {' and '.join(missing)} in {ENV_FILE}")
-    client = ModelAPI(chosen["MODEL_BASE_URL"], chosen["MODEL_API_KEY"], timeout=600)
+    client = ModelAPI(chosen["MODEL_BASE_URL"], chosen["MODEL_API_KEY"], timeout=timeout)
     return client, chosen["AGENT_MODEL"]

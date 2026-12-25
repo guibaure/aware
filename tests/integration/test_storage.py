@@ -19,6 +19,7 @@ from aware import (
 from aware.benchmark import BenchmarkRunner
 from aware.contracts import WorkflowDefinition
 from aware.evaluation import EvaluationCase, EvaluationResult, binary_metrics
+from tests.objectives import OBJECTIVE, RULES
 
 
 class MemoryRunStore:
@@ -91,7 +92,7 @@ def test_custom_state_codec_and_memory_checkpoint_survive_runner_restart():
             return State(int(value))
 
     store = MemoryRunStore()
-    definition = WorkflowDefinition("count", (Step("count", "increment"),), "count")
+    definition = WorkflowDefinition("count", (Step("count", "increment"),), "count", OBJECTIVE)
     tools = {"increment": WorkflowTool("increment", lambda state, key: State(state.count + 1))}
     first = WorkflowRunner[State](
         tools,
@@ -99,10 +100,13 @@ def test_custom_state_codec_and_memory_checkpoint_survive_runner_restart():
         definition=definition,
         codec=Codec(),
         policies={"increment": ActionPolicy.APPROVAL},
+        rules=RULES,
     ).start(State(2))
     assert first.status == "awaiting_approval"
     assert store.load(first.run_id)["state"] == "2"
-    restarted = WorkflowRunner[State](tools, store, definition=definition, codec=Codec())
+    restarted = WorkflowRunner[State](
+        tools, store, definition=definition, codec=Codec(), rules=RULES
+    )
     result = restarted.resume(first.run_id, approve=True)
     assert result.state == State(3)
     assert result.status == "completed"

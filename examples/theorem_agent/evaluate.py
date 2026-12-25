@@ -2,34 +2,71 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
 from aware.evaluation import (
     EvaluationCase,
     EvaluationResult,
-    precision_at_k,
-    recall_at_k,
+    ranking_result,
+    score_saved_ranking,
     state_metrics,
 )
+from aware.execution import Journal, digest
 from aware.matching import PipelineOutcome
 from aware.matching.catalogue import SQLiteCatalogue
 from aware.matching.model_api import model_workflow
+from aware.objectives import Acceptance, ObjectiveSpec, Observation, assess
+from aware.storage import SQLiteBenchmarkStore
 from examples.math_results_pilot.pilot import DATA, Pilot, Row, load_pilot, pipeline
 from examples.math_results_pilot.run_benchmark import (
     CACHE,
+    CACHE_SHA256,
     DEFAULT_ENDPOINT,
     MODEL_ID,
     MODEL_REVISION,
     CountingClient,
 )
-from examples.theorem_agent.agent import APPROACHES, RESULTS, read_rows
+from examples.theorem_agent.agent import APPROACHES, RESULTS, RULES, find, read_rows
 
 RANKS = (1, 5, 10)
 METRICS = tuple(f"{letter}@{k}" for letter in "PR" for k in RANKS)
 ENOUGH = 20  # Theorems. The margin itself is unreliable below.
+# Families kept for the scores. Once somebody tunes the instructions on them, their scores prove
+# nothing. They are the first ones by the SHA-256 of their names, up to ENOUGH theorems. The draw
+# left out the families of the first trials, and PFR, whose ten theorems come from one project.
+HELD_OUT = frozenset(
+    {
+        "banach-fixed",
+        "basel",
+        "bernoulli",
+        "cauchy-schwarz",
+        "de-moivre",
+        "dominated-convergence",
+        "euler-totient",
+        "fundamental-calculus",
+        "galois",
+        "hahn-banach",
+        "intermediate-value",
+        "quadratic-reciprocity",
+        "radon-nikodym",
+        "rolle",
+        "sylow",
+        "urysohn",
+        "weierstrass",
+        "wilson",
+        "yoneda",
+    }
+)
 Rankings = Mapping[str, Sequence[str]]
+
+
+def held_out(pilot: Pilot) -> list[str]:
+    return [key for key, row in pilot.problems.items() if row["family_id"] in HELD_OUT]
 
 
 def embedding_rankings(pilot: Pilot) -> dict[str, Rankings]:
@@ -37,6 +74,8 @@ def embedding_rankings(pilot: Pilot) -> dict[str, Rankings]:
     with CACHE.open("rb") as file:
         if file.read(8) == b"version ":
             return {}
+    if hashlib.sha256(CACHE.read_bytes()).hexdigest() != CACHE_SHA256:
+        raise ValueError("Embedding cache digest mismatch")
     flow = model_workflow(
         CountingClient(DEFAULT_ENDPOINT, offline=True),
         embedding_model=MODEL_ID,
@@ -62,15 +101,10 @@ def embedding_rankings(pilot: Pilot) -> dict[str, Rankings]:
 
 
 def score(references: Mapping[str, set[str]], rankings: Rankings) -> dict[str, EvaluationResult]:
-    rows = {}
-    for key, ids in rankings.items():
-        measures = {f"P@{k}": precision_at_k(ids, references[key], k) for k in RANKS}
-        measures |= {f"R@{k}": recall_at_k(ids, references[key], k) for k in RANKS}
-        metrics = {name: value for name, value in measures.items() if value is not None}
-        rows[key] = EvaluationResult(
-            key, "completed" if ids else "empty", list(ids), metrics=metrics
-        )
-    return rows
+    return {
+        key: ranking_result(key, ids, references[key], cutoffs=RANKS)
+        for key, ids in rankings.items()
+    }
 
 
 def gap(rows: Mapping[str, EvaluationResult], baseline: Mapping[str, EvaluationResult]) -> str:
@@ -107,18 +141,23 @@ def reviewed(decisions: Sequence[Row], references: Mapping[str, set[str]]) -> st
     )
 
 
-def report(pilot: Pilot, folder: Path = RESULTS) -> str:
-    """Return the comparison as a Markdown table, followed by what the reviewers found."""
+def report(pilot: Pilot, folder: Path = RESULTS, theorems: Collection[str] | None = None) -> str:
+    """Return the comparison as a Markdown table, followed by what the reviewers found.
+
+    By default, it covers every theorem.
+    """
     references = pilot.references()
-    problems = list(pilot.problems)
+    problems = [key for key in pilot.problems if theorems is None or key in theorems]
     idf = {r.query_id: r.candidates.identities for r in pilot.rank(problems, "idf_cosine", 10)}
     overlap = {r.query_id: r.candidates.identities for r in pilot.rank(problems, "overlap", 10)}
     baseline = score(references, idf)
-    decisions = read_rows(folder / "decisions.jsonl")
+    decisions = [
+        row for row in read_rows(folder / "decisions.jsonl") if row["problem_id"] in problems
+    ]
     lines = [["Approach", "Theorems", *METRICS, "P@10 against IDF", "Accepted"]]
 
     def add(name: str, rankings: Rankings, accepted: str = "") -> None:
-        rows = score(references, rankings)
+        rows = score(references, {key: rankings[key] for key in problems if key in rankings})
         cases = [EvaluationCase(key, None, references[key], True) for key in rows]
         summary = state_metrics(cases, list(rows.values()))
         cells = [f"{summary[metric]:.1%}" for metric in METRICS]
@@ -127,11 +166,29 @@ def report(pilot: Pilot, folder: Path = RESULTS) -> str:
 
     add("Shared identifiers", overlap)
     add("IDF", idf)
+    # What the strict approaches gain before any model reads anything.
+    add(
+        "IDF, theorem's library only",
+        {
+            key: find(pilot, key, pilot.problems[key]["query"]["formal_statement"], True, 10)
+            for key in problems
+        },
+    )
     for name, rankings in embedding_rankings(pilot).items():
         add(name, rankings)
     tried = set()
     for file in sorted((folder / "runs").glob("*.jsonl")):
-        runs = read_rows(file)
+        entries = read_rows(file)
+        if (
+            len({r["problem_id"] for r in entries}) != len(entries)
+            or len({(r["model"], r["approach"], r["version"]) for r in entries}) > 1
+        ):
+            raise ValueError(f"Mixed or duplicate runs in {file}")
+        runs = [
+            run for run in entries if run["problem_id"] in problems and not run.get("simulation")
+        ]
+        if not runs:
+            continue
         keys = {run["run_id"] for run in runs}
         judged = [row["decision"] == "accept" for row in decisions if row["run_id"] in keys]
         tried.add(runs[0]["approach"])
@@ -147,8 +204,73 @@ def report(pilot: Pilot, folder: Path = RESULTS) -> str:
     return table(lines) + (f"\n\n{reviewed(decisions, references)}" if decisions else "")
 
 
+def acceptance(row: Row) -> Acceptance:
+    """Judge an exported run again with the current rules, without calling a model."""
+    observations = tuple(Observation(**item) for item in row["observations"])
+    return assess(ObjectiveSpec(**row["objective"]), row, observations, RULES)
+
+
+def summary(pilot: Pilot, folder: Path = RESULTS) -> str:
+    """Return the comparison on every theorem, then on the held-out ones."""
+    held = held_out(pilot)
+    return (
+        f"{report(pilot, folder)}\n\n"
+        f"On the {len(held)} held-out theorems only:\n\n{report(pilot, folder, held)}"
+    )
+
+
 def main() -> None:
-    print(report(load_pilot(DATA)))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--state-dir", type=Path)
+    args = parser.parse_args()
+    pilot = load_pilot(DATA)
+    if not args.state_dir:
+        print(summary(pilot))
+        return
+    path = args.state_dir / "operations.sqlite3"
+    if not path.exists():
+        parser.error("Missing journal")
+    labels = pilot.references()
+    held = held_out(pilot)
+    with Journal(path).transaction() as db:
+        rows = db.execute(
+            "select output,manifest from operations join runs on run=id "
+            "where location='export' and output is not null order by run"
+        ).fetchall()
+    archive = SQLiteBenchmarkStore(args.state_dir / "scores.sqlite3").outputs
+    if archive is None:
+        parser.error("Incompatible score archive")
+    for output, manifest in rows:
+        row = json.loads(output)
+        key = row["problem_id"]
+        spec = json.loads(manifest)
+        repetition = spec["settings"]["repetition"]
+        configuration = row.get("configuration", row["version"])
+        metrics = score_saved_ranking(
+            archive,
+            ("theorem:" + repetition, configuration, key),
+            digest([spec["definition"], pilot.manifest]),
+            [s["id"] for s in row["suggestions"]],
+            labels.get(key),
+            evaluator="pilot-v1",
+        ).metrics
+        print(
+            json.dumps(
+                {
+                    "evaluator": "pilot-v1",
+                    "run": row["run_id"],
+                    "case": key,
+                    "held_out": key in held,
+                    "labelled": labels.get(key) is not None,
+                    "configuration": configuration,
+                    "repetition": repetition,
+                    "simulation": row["simulation"],
+                    "metrics": metrics,
+                    "acceptance": acceptance(row).verdict,
+                    "usage": row["usage"],
+                }
+            )
+        )
 
 
 if __name__ == "__main__":

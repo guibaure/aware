@@ -15,6 +15,7 @@ from aware.matching.contracts import (
     StageSnapshot,
     StageTraceError,
 )
+from aware.matching.transitions import RecoveryError, checkpoint
 
 
 class CandidateAssessor(Protocol):
@@ -85,7 +86,7 @@ class RefinedRetriever:
                 not return a CandidateBatch.
         """
         try:
-            generated = self.generator.retrieve(query, catalogue)
+            generated = checkpoint("generator", self.generator.retrieve, query, catalogue)
         except StageTraceError as exc:
             raise StageTraceError(
                 str(exc),
@@ -129,7 +130,9 @@ class RefinedRetriever:
             snapshots.append(StageSnapshot("assessment", StageOutcome.SKIPPED, None))
             return CandidateBatch(limited.candidates, limited.source_provenance, tuple(snapshots))
         try:
-            assessed = self.assessor.assess(query, catalogue, limited)
+            assessed = checkpoint("assessment", self.assessor.assess, query, catalogue, limited)
+        except RecoveryError:
+            raise
         except Exception as exc:
             snapshots.append(StageSnapshot("assessment", StageOutcome.FAILED, None))
             raise StageTraceError(str(exc), snapshots) from exc
@@ -202,7 +205,7 @@ class FusionRetriever:
         snapshots: list[StageSnapshot] = []
         for name, child in self.children.items():
             try:
-                batch = child.retrieve(query, catalogue)
+                batch = checkpoint("child:" + name, child.retrieve, query, catalogue)
             except StageTraceError as exc:
                 snapshots.extend(
                     StageSnapshot(
@@ -212,6 +215,8 @@ class FusionRetriever:
                 )
                 snapshots.append(StageSnapshot(f"children.{name}", StageOutcome.FAILED, None))
                 raise StageTraceError(str(exc), snapshots) from exc
+            except RecoveryError:
+                raise
             except Exception as exc:
                 snapshots.append(StageSnapshot(f"children.{name}", StageOutcome.FAILED, None))
                 raise StageTraceError(str(exc), snapshots) from exc
@@ -237,7 +242,9 @@ class FusionRetriever:
         if any(not isinstance(batch, CandidateBatch) for batch in generated.values()):
             raise TypeError("fusion retrieval children must return CandidateBatch")
         try:
-            fused = self.fusion(generated)
+            fused = checkpoint("fusion", self.fusion, generated)
+        except RecoveryError:
+            raise
         except Exception as exc:
             snapshots.append(StageSnapshot("fusion", StageOutcome.FAILED, None))
             raise StageTraceError(str(exc), snapshots) from exc

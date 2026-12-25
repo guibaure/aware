@@ -41,17 +41,55 @@ All notable changes are recorded here. The format follows
 - `ModelAPI.chat`, which sends a conversation to a chat model. An error of the model server
   now carries the start of its message.
 - Theorem agent example: an LLM agent on the maths pilot, with a model named in a `.env` file,
-  a comparison of precision and recall, a page to review its suggestions, and examples drawn
+  a comparison of precision and recall, theorems held out from the tuning,
+  a page to review its suggestions, and examples drawn
   from the reviews.
+- Generic matching entry points for word search, stage composition and ranked IDs, with a
+  record index helper that reports duplicate identifiers.
+- Separate embedding and chat providers, a bounded reranking stage and reusable vector search.
+- Shared ranking results, precision and recall aggregation, and retrieval ceilings.
+- Matching quick-start guide for application records, model stages and evaluation.
+- Durable operations: `Journal` and `Session` save the intent, raw reply and validated output of
+  each call, so that a resumed run never repeats a confirmed one.
+- Audited changes of limits and policies on a saved run, with `Session.configure` or
+  `python -m aware.control`.
+- Delegation to child agents with isolated contexts, call budgets, capabilities and output
+  contracts, ordered joins, reported failures and saved resolutions, which can wait for an
+  application decision.
+- Versioned prompt definitions with fragments and typed variables, and generated prompts.
+- A coordinator with authenticated workers and clients, on loopback or over TLS.
+- Checkpoints between the stages of a matching workflow, and filters that keep a decision for
+  every candidate.
+- Evaluation of saved outputs without running the workflow again, and separate repetitions.
+- Optional gVisor executor for untrusted tools.
+- Theorem agent example: durable single-agent and team runs, offline or with workers.
+- Objectives with mandatory criteria, checked before anything runs, and an acceptance verdict that
+  is separate from the status of a run.
+- Observations with their source and limits, and decisions saved with their context, their
+  reservation and the work that they start.
+- Linked runs, with `Journal.fork`, for a change of objective, prompt or policy. They share one
+  budget, and reuse earlier results only if the stated dependencies haven't changed.
+- Theorem agent example: a fixed policy that accepts, disputes or refuses each suggestion, rulings
+  on objections, and verdicts recomputed from the exports.
 
 ### Changed
 
+- `WorkflowDefinition`, `AgentDriver`, `ExecutionManifest` and `DelegationSpec` require an
+  objective, and `WorkflowRunner` or `Journal` the rules that it names. The workflows of a
+  coordinator are `aware.control.Workflow` values.
+- Cancelling a run returns the calls that its children never sent. It used to keep them reserved.
 - Python 3.11 is the oldest supported version. Python 3.10 reached its end of life in
   October 2026.
 - `str()` and `format()` of a public enum member return its value, such as `approval`.
 - The model adapter is imported from `aware.matching.model_api`.
 - The examples run from a clone of the repository, with `python -m examples.<name>`. The
   package no longer includes them.
+- `ModelAPI.reranker` refuses a query or a record that is not text, unless `query_text` or
+  `record_text` says what to send. It used to send the whole value.
+- `model_workflow` refuses a query that is not text, unless `query_text` returns its text. It
+  used to convert the query with `str`.
+- `ModelAPI.semantic` calls the new `ModelAPI.embeddings`, which returns the whole response of the
+  server. A subclass that intercepts requests should override it instead of `embed`.
 
 ### Fixed
 

@@ -1,5 +1,7 @@
 # Matching arbitrary records
 
+For a first working example, see [Match records from your application](matching-quickstart.md).
+
 Use a mapping of stable string IDs to application objects. The query and the
 records can have different types. The application supplies identity, eligibility
 and scoring. The workflow applies hard exclusions before preparing any catalogue.

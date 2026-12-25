@@ -8,11 +8,14 @@
 
 AWARE is a Python library for building tool-using workflows, controlling external actions, recovering interrupted runs, and measuring outcomes. It has no runtime dependencies. The API is in alpha and may change before the first release.
 
+[Run the durable single-agent and team examples](docs/durable-execution.md) with a simulated model, then evaluate saved outputs without a model connection. The guide covers recovery guarantees, worker configuration and current limitations.
+
 ## What it provides
 
 - **Workflow execution** — Declare steps, branches and reusable subworkflows, or let an agent driver choose a tool.
 - **Action controls** — Set tools to automatic, approval-required or forbidden, always or according to the state of the run. Tools with external effects require an explicit policy. A reviewer can edit the state while approving.
 - **Recovery** — Checkpoint every workflow transition in SQLite or a supplied store. Retry a failed step from the last checkpoint. Resolve uncertain external effects without silently replaying them.
+- **Durable agents** — Journal each model call, delegate to child agents with their own context and budget, and run them locally or on workers.
 - **Benchmark campaigns** — Evaluate named configurations on the same cases. Persist results, resume completed cases, compare baselines and check deployment bounds.
 - **Composable matching** — Combine lexical, semantic, hybrid and model-backed stages over application records of any type. Keep domain rules in the application and store reusable embeddings in SQLite when needed.
 
@@ -35,6 +38,7 @@ This workflow drafts a reply, then waits for a person before it sends it. The ru
 ```python
 from aware import (
     ActionPolicy,
+    ObjectiveSpec,
     SQLiteRunStore,
     Step,
     WorkflowDefinition,
@@ -62,8 +66,10 @@ runner = WorkflowRunner(
         "reply-v1",
         (Step("write", "draft", "deliver"), Step("deliver", "send")),
         start="write",
+        objective=ObjectiveSpec("reply-v1", {"names the customer": "names-customer-v1"}),
     ),
     policies={"send": ActionPolicy.APPROVAL},
+    rules={"names-customer-v1": lambda state, observations: state["customer"] in state["reply"]},
 )
 
 run = runner.start({"customer": "Ada"})
@@ -71,6 +77,7 @@ print(run.status, run.pending_tool)  # awaiting_approval send
 
 run = runner.resume(run.run_id, approve=True)
 print(run.status, run.state["sent"])  # completed True
+print(run.acceptance.verdict)  # satisfied
 ```
 
 ### Match records
@@ -133,7 +140,7 @@ These commands give the following results. Recall@K is the share of the cited de
 
 No ranking can reach 100%, because a proof can cite more than K declarations: 12 theorems cite more than 50. On a machine with two CPUs, the hybrid run took 35.8 seconds when it had to embed the 836 texts, and 3.1 seconds with the cached embeddings. The [report](examples/math_results_pilot/results/performance.json) records the method, the model, the timings and a digest of each ranking.
 
-None of these rankings uses an LLM. The [theorem agent](examples/theorem_agent/README.md) puts one beside them: name a model in a `.env` file, compare its precision and recall with those above, and review each suggestion with its reason, its evidence and rule checks. Choosing from IDF's first 20 declarations, `gpt-6-luna` reaches a Recall@10 of 35.08%. Searching by itself, it does not beat IDF yet.
+None of these rankings uses an LLM. The [theorem agent](examples/theorem_agent/README.md) puts one beside them: name a model in a `.env` file, compare its precision and recall with those above, and review each suggestion with its reason, its evidence and rule checks. Choosing from IDF's first 50 declarations, `gpt-6-luna` reaches a Recall@10 of 40.05%. Searching by itself, it reaches 37.34%.
 
 ## Examples
 
@@ -150,8 +157,10 @@ The complete [testing, benchmarking and evaluation guide](docs/testing-and-evalu
 ## Project documents
 
 - [Architecture](docs/architecture.md)
+- [Durable execution](docs/durable-execution.md)
 - [Testing, benchmarking and evaluation](docs/testing-and-evaluation.md)
 - [Matching workflows](docs/matching-workflows.md)
+- [Matching quick start](docs/matching-quickstart.md)
 - [Contributing](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md)
 - [Security policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)

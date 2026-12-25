@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -13,6 +13,7 @@ from typing import cast
 from aware import (
     ActionPolicy,
     Branch,
+    ObjectiveSpec,
     RunResult,
     RunStore,
     SQLiteBenchmarkStore,
@@ -144,6 +145,7 @@ def document_runner(store: RunStore) -> WorkflowRunner[DocumentState]:
             Step("publish", "publish"),
         ),
         "summarize",
+        ObjectiveSpec("publish-summary-v1", {"published_summary": "published-summary-v1"}),
     )
     definition = WorkflowDefinition(
         "document-review-v1",
@@ -158,6 +160,7 @@ def document_runner(store: RunStore) -> WorkflowRunner[DocumentState]:
             Step("reject", "reject"),
         ),
         "classify",
+        ObjectiveSpec("document-review-v1", {"decided": "decided-v1"}),
     )
     return WorkflowRunner(
         tools,
@@ -165,6 +168,12 @@ def document_runner(store: RunStore) -> WorkflowRunner[DocumentState]:
         definition=definition,
         policies={"publish": ActionPolicy.APPROVAL},
         max_steps=4,
+        rules={
+            "decided-v1": lambda state, observations: "disposition" in state,
+            "published-summary-v1": lambda state, observations: (
+                bool(state["summary"]) and state["disposition"] == "published"
+            ),
+        },
     )
 
 
@@ -186,12 +195,12 @@ def run_demo(directory: str | Path) -> BenchmarkReport:
     directory = Path(directory)
     store = SQLiteRunStore(directory / "workflows.sqlite3")
 
-    def execute(configuration: object, document: object) -> RunResult[DocumentState]:
+    def execute(configuration: object, document: object) -> dict[str, object]:
         runner = document_runner(store)
         result = runner.start({"document": document})
         if result.status == "awaiting_approval":
             result = document_runner(store).resume(result.run_id, approve=True)
-        return result
+        return asdict(result)
 
     cases = (
         EvaluationCase(
@@ -213,7 +222,7 @@ def run_demo(directory: str | Path) -> BenchmarkReport:
         workflow_id="document-review-v1",
         evaluator_id="document-state-v1",
         execute=execute,
-        evaluate=evaluate_document,
+        evaluate=lambda case, output: evaluate_document(case, RunResult(**output)),
         aggregate=state_metrics,
     ).run("document-demo", cases, {"local": {}})
 

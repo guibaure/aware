@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from itertools import takewhile
 from types import MappingProxyType
-from typing import cast
+from typing import TypeVar, cast
 
 from aware.matching.contracts import (
     Candidate,
     CandidateBatch,
     ComponentRequirements,
+    PipelineOutcome,
     PipelineResult,
     PipelineSpec,
     PreparedCatalogueContext,
@@ -21,7 +23,40 @@ from aware.matching.contracts import (
 )
 from aware.matching.eligibility import run_excluding
 from aware.matching.engine import ComponentRegistry, Pipeline
+from aware.matching.lexical import Method, lexical_pipeline
 from aware.matching.preparation import BuilderPreparation
+from aware.matching.transitions import RecoveryError, checkpoint
+
+Record = TypeVar("Record")
+
+
+def index_records(records: Iterable[Record], *, key: Callable[[Record], str]) -> dict[str, Record]:
+    """Index application records by stable identifier without dropping duplicates.
+
+    Args:
+        records: Rows from a file, database or any iterable.
+        key: Returns the string identifier for one record.
+
+    Raises:
+        ValueError: If an identifier is blank, repeated or not a string.
+    """
+    catalogue = {}
+    for record in records:
+        identity = key(record)
+        if not isinstance(identity, str) or not identity.strip() or identity in catalogue:
+            raise ValueError("Expected distinct non-empty string record IDs")
+        catalogue[identity] = record
+    return catalogue
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError("Supply query_text or record_text for structured inputs")
+    return value
+
+
+def _words(text: str) -> list[str]:
+    return text.casefold().split()
 
 
 @dataclass(frozen=True)
@@ -95,11 +130,16 @@ class _Stages:
         outputs: dict[str, CandidateBatch] = {}
         trace: list[StageSnapshot] = []
 
-        def record(name: str, batch: CandidateBatch) -> None:
+        def record(name: str, batch: CandidateBatch) -> CandidateBatch:
             if not isinstance(batch, CandidateBatch) or any(
                 k not in catalogue.records for k in batch.identities
             ):
                 raise ValueError("Invalid batch or ineligible candidate")
+            # A stage that builds a new batch must not lose the log of the earlier filters.
+            earlier, log = current.decisions, batch.decisions
+            pairs = zip(earlier, log, strict=False)
+            inherited = len(list(takewhile(lambda pair: pair[0] == pair[1], pairs)))
+            batch = batch.with_decisions((*earlier, *log[inherited:]))
             outputs[name] = batch
             trace.append(
                 StageSnapshot(
@@ -108,12 +148,14 @@ class _Stages:
                     batch.identities,
                 )
             )
+            return batch
 
         name = "initial"
         try:
             if self.base:
-                current = self.base.retriever.retrieve(query, catalogue)
-                record(name, current)
+                current = record(
+                    name, checkpoint("initial", self.base.retriever.retrieve, query, catalogue)
+                )
                 trace.extend(
                     StageSnapshot(f"initial.{s.path}", s.outcome, s.candidate_ids)
                     for s in current.snapshots
@@ -126,8 +168,9 @@ class _Stages:
                     MappingProxyType(outputs.copy()),
                     query.query_id,
                 )
-                current = fn(context)
-                record(name, current)
+                current = record(name, checkpoint(name, fn, context))
+        except RecoveryError:
+            raise
         except Exception as exc:
             trace.append(StageSnapshot(name, StageOutcome.FAILED, None))
             raise StageTraceError(f"{name}: {type(exc).__name__}", trace) from exc
@@ -161,6 +204,9 @@ class MatchingWorkflow:
         eligible: Callable[[object, str, object], bool] | None = None,
     ):
         self.eligible = eligible
+        self._initial = pipeline
+        self._query_id = query_id
+        self._stages = dict(stages or {})
         if pipeline is not None:
             if query_id is not None or (stages and "initial" in stages):
                 raise ValueError("Existing pipelines provide query_id and initial retrieval")
@@ -190,6 +236,80 @@ class MatchingWorkflow:
                 rerankers={"rank": lambda _: reranker},
             ),
         )
+
+    @classmethod
+    def lexical(
+        cls,
+        *,
+        top_k: int = 20,
+        method: Method = "idf_cosine",
+        record_text: Callable[[object], str] = _text,
+        query_text: Callable[[object], str] = _text,
+        query_id: Callable[[object], str] | None = None,
+        eligible: Callable[[object, str, object], bool] | None = None,
+        tokenize: Callable[[str], Iterable[str]] = _words,
+        tokenizer_id: str = "casefold-split-v1",
+    ) -> MatchingWorkflow:
+        """Start a workflow with a word search over eligible records.
+
+        Args:
+            top_k: Maximum number of records that share a term with the query.
+            method: Smoothed IDF cosine similarity or binary overlap.
+            record_text: Extracts searchable text from a record. Defaults to plain strings.
+            query_text: Extracts the query text that subsequent stages also receive.
+            query_id: Stable query identifier. Defaults to the query text.
+            eligible: Checks the original query, record ID and record before indexing.
+            tokenize: Splits text into terms. Defaults to case-insensitive words.
+            tokenizer_id: Identity of the tokeniser and text projection.
+        """
+        initial = lexical_pipeline(
+            tokenize=tokenize,
+            tokenizer_id=tokenizer_id,
+            method=method,
+            top_k=top_k,
+            query_id=query_id or query_text,
+            query_text=query_text,
+            record_text=record_text,
+            include_zero=False,
+        )
+        return cls(initial, eligible=eligible)
+
+    def then(self, name: str, stage: MatchStage) -> MatchingWorkflow:
+        """Return a new workflow with one more stage before final matching and reranking.
+
+        Args:
+            name: Unique stage name without dots. The base retriever uses `initial`.
+            stage: Receives the current batch, previous outputs and eligible catalogue.
+
+        Raises:
+            ValueError: If the name is invalid or reused, or the stage is not callable.
+        """
+        if name in self._stages:
+            raise ValueError(f"Duplicate stage name {name!r}")
+        return MatchingWorkflow(
+            self._initial,
+            query_id=self._query_id,
+            stages={**self._stages, name: stage},
+            eligible=self.eligible,
+        )
+
+    def search(
+        self, catalogue: Mapping[str, object], query: object, *, excluded: Collection[str] = ()
+    ) -> tuple[str, ...]:
+        """Return ranked IDs for one query. Use run() for scores and stage snapshots.
+
+        Args:
+            catalogue: Records indexed by string ID.
+            query: The application query.
+            excluded: IDs to remove before any stage runs.
+
+        Raises:
+            RuntimeError: If execution failed, so partial results cannot pass as a ranking.
+        """
+        result = self.run(catalogue, query, excluded=excluded)
+        if result.outcome == PipelineOutcome.EXECUTION_FAILED:
+            raise RuntimeError(f"{result.failure_stage}: {result.error}")
+        return result.candidates.identities
 
     @classmethod
     def from_scorer(
@@ -298,17 +418,27 @@ def reciprocal_rank_fusion(*sources: str, offset: int = 60) -> MatchStage:
     return fuse
 
 
-def rerank_stage(order: Callable[[MatchContext], Sequence[str]]) -> MatchStage:
+def rerank_stage(
+    order: Callable[[MatchContext], Sequence[str]], *, limit: int | None = None
+) -> MatchStage:
     """Validate a local or remote ranking before accepting it.
 
     Args:
         order: Returns the identifiers of the current candidates, best first. It must list
             each of them once.
+        limit: Reorder only the first few candidates. The rest keep their positions.
+            This limits current, not the eligible catalogue or earlier stage outputs.
     """
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("Expected a positive reranking limit")
 
     def rerank(ctx: MatchContext) -> CandidateBatch:
         if not ctx.current.candidates:
             return ctx.current
+        head = ctx.current.candidates[:limit]
+        tail = ctx.current.candidates[len(head) :]
+        if tail:
+            ctx = replace(ctx, current=replace(ctx.current, candidates=head))
         keys = order(ctx)
         if isinstance(keys, (str, bytes)):
             raise ValueError("Expected an ordered sequence of IDs")
@@ -316,6 +446,6 @@ def rerank_stage(order: Callable[[MatchContext], Sequence[str]]) -> MatchStage:
         items = {c.catalogue_id: c for c in ctx.current.candidates}
         if len(ids) != len(items) or set(ids) != items.keys():
             raise ValueError("Expected a permutation of the current candidates")
-        return CandidateBatch(tuple(items[k] for k in ids), ctx.current.source_provenance)
+        return CandidateBatch(tuple(items[k] for k in ids) + tail, ctx.current.source_provenance)
 
     return rerank
