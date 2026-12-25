@@ -9,6 +9,7 @@ failures.
 
 | Module | Responsibility |
 |---|---|
+| `aware.objectives` | `ObjectiveSpec`, `Observation`, `DecisionContext`, `DecisionRecord`, and the acceptance verdict. |
 | `aware.contracts` | Workflow vocabulary: `Step`, `Branch`, `Subworkflow`, `WorkflowDefinition`, `WorkflowTool`, `AgentDriver`, `RunResult`. |
 | `aware.policies` | `ActionPolicy`: `AUTOMATIC`, `APPROVAL`, `FORBIDDEN`. |
 | `aware.composition` | Compiles a definition and its subworkflows into one graph of qualified step names. |
@@ -18,6 +19,7 @@ failures.
 | `aware.config` | Settings from the command line, the environment, `.env` and defaults, with their origin. |
 | `aware.prompts` | Versioned prompt definitions, rendering and generated prompts. |
 | `aware.agents` | Delegations, joins, resolutions and call budgets. |
+| `aware.decisions` | Admissible actions, preferences, and decisions saved with what they reserve. |
 | `aware.artifacts` | Verified bytes, stored before their reference is published. |
 | `aware.service`, `aware.control` | Coordinator: worker assignments, client commands and the `python -m aware.control` command. |
 | `aware.worker`, `aware.remote` | Worker loop and TLS clients. |
@@ -53,6 +55,32 @@ recursive inclusion, name collisions and tools missing from the runner.
 
 Instead of a definition, a runner can take an `AgentDriver`, whose `choose(state, tools)`
 names the next tool or returns `None` to stop.
+
+### Objective and acceptance
+
+Every definition, subworkflow and driver declares an `ObjectiveSpec`: at least one mandatory
+criterion, each with the versioned name of its evaluator. The application passes the evaluators
+as `rules`, and the runner refuses an objective that names an unknown one before it runs
+anything. An evaluator receives the final state and the observations of the run. It returns
+True, False, or None if it can't tell.
+
+`RunResult.acceptance` is separate from `RunResult.status`. A run can complete without
+achieving its objective.
+
+| Verdict | Meaning |
+|---|---|
+| `satisfied` | Every mandatory criterion is satisfied. |
+| `not_satisfied` | At least one mandatory criterion isn't. |
+| `indeterminate` | None is known to fail, but at least one isn't established. An unfinished run starts here. |
+
+Diagnostics are criteria that inform and never block. If an evaluator raises, its criterion stays
+indeterminate and `errors` says why: the output is saved, so `assess` can judge it again.
+`RunResult.nested` holds the verdict on each subworkflow. It is judged on the final state, and
+stays `indeterminate` if the run skipped it. The steps of a subworkflow inherit its objective and
+the constraints of the enclosing one.
+
+[Durable execution](durable-execution.md#decide-from-evidence) adds observations, decisions and
+linked runs.
 
 ### Running a step
 

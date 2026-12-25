@@ -38,6 +38,7 @@ This workflow drafts a reply, then waits for a person before it sends it. The ru
 ```python
 from aware import (
     ActionPolicy,
+    ObjectiveSpec,
     SQLiteRunStore,
     Step,
     WorkflowDefinition,
@@ -65,8 +66,10 @@ runner = WorkflowRunner(
         "reply-v1",
         (Step("write", "draft", "deliver"), Step("deliver", "send")),
         start="write",
+        objective=ObjectiveSpec("reply-v1", {"names the customer": "names-customer-v1"}),
     ),
     policies={"send": ActionPolicy.APPROVAL},
+    rules={"names-customer-v1": lambda state, observations: state["customer"] in state["reply"]},
 )
 
 run = runner.start({"customer": "Ada"})
@@ -74,6 +77,7 @@ print(run.status, run.pending_tool)  # awaiting_approval send
 
 run = runner.resume(run.run_id, approve=True)
 print(run.status, run.state["sent"])  # completed True
+print(run.acceptance.verdict)  # satisfied
 ```
 
 ### Match records
