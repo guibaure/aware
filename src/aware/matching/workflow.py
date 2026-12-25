@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import takewhile
 from types import MappingProxyType
 from typing import TypeVar, cast
 
@@ -24,6 +25,7 @@ from aware.matching.eligibility import run_excluding
 from aware.matching.engine import ComponentRegistry, Pipeline
 from aware.matching.lexical import Method, lexical_pipeline
 from aware.matching.preparation import BuilderPreparation
+from aware.matching.transitions import RecoveryError, checkpoint
 
 Record = TypeVar("Record")
 
@@ -128,11 +130,16 @@ class _Stages:
         outputs: dict[str, CandidateBatch] = {}
         trace: list[StageSnapshot] = []
 
-        def record(name: str, batch: CandidateBatch) -> None:
+        def record(name: str, batch: CandidateBatch) -> CandidateBatch:
             if not isinstance(batch, CandidateBatch) or any(
                 k not in catalogue.records for k in batch.identities
             ):
                 raise ValueError("Invalid batch or ineligible candidate")
+            # A stage that builds a new batch must not lose the log of the earlier filters.
+            earlier, log = current.decisions, batch.decisions
+            pairs = zip(earlier, log, strict=False)
+            inherited = len(list(takewhile(lambda pair: pair[0] == pair[1], pairs)))
+            batch = batch.with_decisions((*earlier, *log[inherited:]))
             outputs[name] = batch
             trace.append(
                 StageSnapshot(
@@ -141,12 +148,14 @@ class _Stages:
                     batch.identities,
                 )
             )
+            return batch
 
         name = "initial"
         try:
             if self.base:
-                current = self.base.retriever.retrieve(query, catalogue)
-                record(name, current)
+                current = record(
+                    name, checkpoint("initial", self.base.retriever.retrieve, query, catalogue)
+                )
                 trace.extend(
                     StageSnapshot(f"initial.{s.path}", s.outcome, s.candidate_ids)
                     for s in current.snapshots
@@ -159,8 +168,9 @@ class _Stages:
                     MappingProxyType(outputs.copy()),
                     query.query_id,
                 )
-                current = fn(context)
-                record(name, current)
+                current = record(name, checkpoint(name, fn, context))
+        except RecoveryError:
+            raise
         except Exception as exc:
             trace.append(StageSnapshot(name, StageOutcome.FAILED, None))
             raise StageTraceError(f"{name}: {type(exc).__name__}", trace) from exc

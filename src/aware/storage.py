@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Generic, NamedTuple, Protocol, TypedDict, TypeVar, cast
 
+from aware.execution import Session, encode
+
 State = TypeVar("State")
 
 
@@ -249,6 +251,59 @@ class SQLiteRunStore:
         return tuple(cast(RunEvent, dict(row)) for row in rows)
 
 
+OUTPUT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS outputs(
+  campaign TEXT,configuration TEXT,case_id TEXT,identity TEXT,data TEXT,
+  PRIMARY KEY(campaign,configuration,case_id));
+CREATE TABLE IF NOT EXISTS scores(
+  campaign TEXT,configuration TEXT,case_id TEXT,evaluator TEXT,labels TEXT,data TEXT,
+  PRIMARY KEY(campaign,configuration,case_id,evaluator,labels));
+"""
+
+
+class OutputArchive:
+    """Store immutable outputs independently of their evaluator and references."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def save(self, key: tuple[str, str, str], identity: str, data: str) -> None:
+        """Publish the complete output before invoking an evaluator."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("insert or ignore into outputs values (?,?,?,?,?)", (*key, identity, data))
+            if db.execute(
+                "select identity,data from outputs "
+                "where campaign=? and configuration=? and case_id=?",
+                key,
+            ).fetchone() != (identity, data):
+                raise ValueError("Output identity or content changed")
+
+    def load(self, key: tuple[str, str, str], identity: str) -> str | None:
+        """Reject a changed case, dataset, workflow or configuration."""
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "select identity,data from outputs "
+                "where campaign=? and configuration=? and case_id=?",
+                key,
+            ).fetchone()
+        if row and row[0] != identity:
+            raise ValueError("Execution input changed")
+        return row[1] if row else None
+
+    def score(self, key: tuple[str, str, str], evaluator: str, labels: str, data: str) -> None:
+        """Keep distinct evaluator and label revisions, rejecting conflicting results."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "insert or ignore into scores values (?,?,?,?,?,?)", (*key, evaluator, labels, data)
+            )
+            if db.execute(
+                "select data from scores where campaign=? and configuration=? "
+                "and case_id=? and evaluator=? and labels=?",
+                (*key, evaluator, labels),
+            ).fetchone() != (data,):
+                raise ValueError("Evaluator returned conflicting scores")
+
+
 class SQLiteBenchmarkStore:
     """Keeps campaigns and the outcome of each case in a SQLite file.
 
@@ -260,6 +315,13 @@ class SQLiteBenchmarkStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path)) as connection:
+            tables = {
+                r[0]
+                for r in connection.execute("select name from sqlite_master where type='table'")
+            }
+            self.outputs = OutputArchive(self.path) if not tables or "outputs" in tables else None
+            if self.outputs:
+                connection.executescript(OUTPUT_SCHEMA)
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS campaigns (
                     campaign_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL,
@@ -330,6 +392,15 @@ class SQLiteBenchmarkStore:
             ValueError: If the case is not uncertain.
         """
         with closing(sqlite3.connect(self.path)) as connection, connection:
+            connection.execute("begin immediate")
+            if (
+                self.outputs
+                and connection.execute(
+                    "select 1 from outputs where campaign=? and configuration=? and case_id=?",
+                    (campaign_id, configuration, case_id),
+                ).fetchone()
+            ):
+                raise ValueError("Case already has a saved output")
             row = connection.execute(
                 "SELECT status FROM outcomes WHERE campaign_id=? AND configuration=? AND case_id=?",
                 (campaign_id, configuration, case_id),
@@ -347,3 +418,54 @@ class SQLiteBenchmarkStore:
                     "WHERE campaign_id=? AND configuration=? AND case_id=?",
                     (result, campaign_id, configuration, case_id),
                 )
+
+
+class JournalRunStore:
+    """Save workflow checkpoints in the operation journal under the same owner fence."""
+
+    def __init__(self, session: Session):
+        self.session = session
+
+    def create(self, row: RunRecord) -> None:
+        """Create the initial checkpoint."""
+        with self.session.change("workflow", "created") as db:
+            db.execute("insert into checkpoints values(?,?)", (self.session.key, encode(row)))
+
+    def load(self, run_id: str) -> RunRecord:
+        """Read the continuation of the current run."""
+        with self.session.journal.transaction() as db:
+            row = db.execute("select data from checkpoints where run=?", (run_id,)).fetchone()
+        if not row or self.session.key != run_id:
+            raise KeyError(run_id)
+        return cast(RunRecord, json.loads(row[0]))
+
+    def write(self, db: sqlite3.Connection, row: RunRecord, event: tuple[str, str] | None) -> None:
+        """Commit a transition alongside an operation or control event."""
+        if (
+            row["run_id"] != self.session.key
+            or not db.execute(
+                "update checkpoints set data=? where run=?", (encode(row), self.session.key)
+            ).rowcount
+        ):
+            raise KeyError(row["run_id"])
+        if event:
+            record = RunEvent(step_count=row["step_count"], tool=event[0], outcome=event[1])
+            db.execute(
+                "insert into transitions values (?,?,?)",
+                (self.session.key, self.session.revision + 1, encode(record)),
+            )
+
+    def save(self, row: RunRecord, *, event: tuple[str, str] | None = None) -> None:
+        """Persist a standalone workflow transition."""
+        with self.session.change(*(event or ("workflow", row["status"]))) as db:
+            self.write(db, row, event)
+
+    def events(self, run_id: str) -> tuple[RunEvent, ...]:
+        """Read workflow events in revision order."""
+        with self.session.journal.transaction() as db:
+            return tuple(
+                json.loads(r[0])
+                for r in db.execute(
+                    "select data from transitions where run=? order by revision", (run_id,)
+                )
+            )

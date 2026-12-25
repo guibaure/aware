@@ -71,6 +71,8 @@ On a graphics card with less than 24 GiB, Ollama gives a model about 4,000 token
    uv run python -m examples.theorem_agent.evaluate
    ```
 
+To run a researcher, a ranker and a critic as separate agents, use the `team` approach. [Durable execution](../../docs/durable-execution.md#run-the-offline-example) gives the commands, which also work offline.
+
 To improve the instructions, compare your versions with `--limit 29`, which leaves the [held-out theorems](#held-out-theorems) alone. Run the others once you have chosen.
 
 ## Compare the approaches

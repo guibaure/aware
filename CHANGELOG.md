@@ -49,6 +49,20 @@ All notable changes are recorded here. The format follows
 - Separate embedding and chat providers, a bounded reranking stage and reusable vector search.
 - Shared ranking results, precision and recall aggregation, and retrieval ceilings.
 - Matching quick-start guide for application records, model stages and evaluation.
+- Durable operations: `Journal` and `Session` save the intent, raw reply and validated output of
+  each call, so that a resumed run never repeats a confirmed one.
+- Audited changes of limits and policies on a saved run, with `Session.configure` or
+  `python -m aware.control`.
+- Delegation to child agents with isolated contexts, call budgets, capabilities and output
+  contracts, ordered joins, reported failures and saved resolutions, which can wait for an
+  application decision.
+- Versioned prompt definitions with fragments and typed variables, and generated prompts.
+- A coordinator with authenticated workers and clients, on loopback or over TLS.
+- Checkpoints between the stages of a matching workflow, and filters that keep a decision for
+  every candidate.
+- Evaluation of saved outputs without running the workflow again, and separate repetitions.
+- Optional gVisor executor for untrusted tools.
+- Theorem agent example: durable single-agent and team runs, offline or with workers.
 
 ### Changed
 
@@ -62,6 +76,8 @@ All notable changes are recorded here. The format follows
   `record_text` says what to send. It used to send the whole value.
 - `model_workflow` refuses a query that is not text, unless `query_text` returns its text. It
   used to convert the query with `str`.
+- `ModelAPI.semantic` calls the new `ModelAPI.embeddings`, which returns the whole response of the
+  server. A subclass that intercepts requests should override it instead of `embed`.
 
 ### Fixed
 

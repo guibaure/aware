@@ -14,6 +14,14 @@ failures.
 | `aware.composition` | Compiles a definition and its subworkflows into one graph of qualified step names. |
 | `aware.runtime` | `WorkflowRunner`: runs the graph, applies policies, resumes runs. |
 | `aware.storage` | Codec and store protocols, plus the SQLite implementations. |
+| `aware.execution` | `Journal` and `Session`: operations, attempts, receipts, budgets and audited changes. |
+| `aware.config` | Settings from the command line, the environment, `.env` and defaults, with their origin. |
+| `aware.prompts` | Versioned prompt definitions, rendering and generated prompts. |
+| `aware.agents` | Delegations, joins, resolutions and call budgets. |
+| `aware.artifacts` | Verified bytes, stored before their reference is published. |
+| `aware.service`, `aware.control` | Coordinator: worker assignments, client commands and the `python -m aware.control` command. |
+| `aware.worker`, `aware.remote` | Worker loop and TLS clients. |
+| `aware.sandbox` | Optional gVisor executor for untrusted tools. |
 | `aware.evaluation` | Cases, results, metrics and paired comparisons. |
 | `aware.benchmark` | `BenchmarkRunner`, baseline comparison, pre-deployment validation. |
 | `aware.matching` | Exports the main names of the next five modules. Import the other four directly. |
@@ -80,6 +88,10 @@ stateDiagram-v2
     uncertain --> ready: resume(resolution="retry" or "completed")
     failed --> ready: resume(resolution="retry")
     limit_reached --> ready: resume(resolution="retry")
+    ready --> waiting_children: delegated work is unfinished
+    ready --> waiting_operation: the executor deferred its reply
+    waiting_children --> ready: resume()
+    waiting_operation --> ready: resume()
 ```
 
 `completed`, `rejected` and `forbidden` are final. A retry starts from the last checkpoint, so
@@ -106,6 +118,10 @@ between leaves `uncertain` in the store. The caller then chooses:
   have happened;
 - `resolution="retry"`, which runs the tool again with the **same** idempotency key, so a
   receiving system can deduplicate it.
+
+These rules apply to a runner with its own store. With a `Session`, each tool call becomes a
+durable operation, and `retry` reuses a saved reply instead of calling the tool again. See
+[durable execution](durable-execution.md).
 
 Events (`effect_started`, `approval_requested`, `approved`, `retry_authorized`,
 `branch:<target>` and so on) are returned in `RunResult.trace`.

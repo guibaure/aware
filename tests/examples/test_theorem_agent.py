@@ -291,16 +291,21 @@ def test_parse_call_needs_exactly_one_call():
             parse_call(text, ["read"])
 
 
-def test_a_failed_call_is_retried_from_the_last_checkpoint(pilot, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(run, "PAUSES", (0, 0))
+def test_a_failed_call_requires_explicit_retry_from_the_last_checkpoint(pilot, tmp_path):
     busy = RuntimeError("Model endpoint returned HTTP 429: slow down")
     submit = {"submit": [suggestion("a")]}
     model = Scripted({"search": "Finset.sum"}, busy, TimeoutError("late"), submit)
     series = Series("agent", "m")
     runner = make_runner(tmp_path, agent_tools(pilot, model, "m"))
-    run.run_series(pilot, series, 1, runner, tmp_path)
+    with pytest.raises(SystemExit, match="slow down"):
+        run.run_series(pilot, series, 1, runner, tmp_path)
+    with pytest.raises(SystemExit, match="slow down"):
+        run.run_series(pilot, series, 1, runner, tmp_path)
+    assert len(model.seen) == 2
+    with pytest.raises(SystemExit, match="late"):
+        run.run_series(pilot, series, 1, runner, tmp_path, retry=True)
+    run.run_series(pilot, series, 1, runner, tmp_path, retry=True)
     assert [len(messages) for messages in model.seen] == [2, 4, 4, 4]
-    assert "slow down" in capsys.readouterr().out
     assert len(read_rows(tmp_path / "runs" / f"{series.label}.jsonl")) == 1
 
 
@@ -312,7 +317,7 @@ def test_a_wrong_key_stops_at_once_and_the_next_command_continues(pilot, tmp_pat
     with pytest.raises(SystemExit, match=r"math-001 stopped as uncertain: .*wrong key"):
         run.run_series(pilot, series, 1, runner, tmp_path)
     assert len(model.seen) == 2
-    run.run_series(pilot, series, 1, runner, tmp_path)
+    run.run_series(pilot, series, 1, runner, tmp_path, retry=True)
     assert len(model.seen) == 3
 
 

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import re
-import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,31 +21,31 @@ from examples.theorem_agent.agent import (
 from examples.theorem_agent.evaluate import held_out, summary
 from examples.theorem_agent.model import PLACEHOLDER, connect, settings
 
-PAUSES = (5, 20, 60)
 DEFAULT = ("rerank-50", "strict-agent")
 
 
-def advance(runner: WorkflowRunner[State], run_id: str, state: State) -> RunResult[State]:
+def advance(
+    runner: WorkflowRunner[State], run_id: str, state: State, *, retry: bool = False
+) -> RunResult[State]:
     """Start a run, or continue it where an earlier command stopped."""
     try:
         result = runner.resume(run_id)
     except KeyError:
         result = runner.start(state, run_id=run_id)
     else:
-        if result.status in {"uncertain", "failed"}:
+        if result.status == "failed" or (result.status == "uncertain" and retry):
             result = runner.resume(run_id, resolution="retry")
-    for pause in PAUSES:
-        # Waiting does not mend a wrong key, address or model name.
-        if result.status != "uncertain" or re.search(r"HTTP 4(?!08|09|29)", result.error):
-            break
-        print(f"  {result.error}\n  Next attempt in {pause} seconds.", flush=True)
-        time.sleep(pause)
-        result = runner.resume(run_id, resolution="retry")
     return result
 
 
 def run_series(
-    pilot: Pilot, series: Series, limit: int | None, runner: WorkflowRunner[State], folder: Path
+    pilot: Pilot,
+    series: Series,
+    limit: int | None,
+    runner: WorkflowRunner[State],
+    folder: Path,
+    *,
+    retry: bool = False,
 ) -> None:
     """Run one series on the theorems it has not covered yet."""
     file = folder / "runs" / f"{series.label}.jsonl"
@@ -60,11 +58,11 @@ def run_series(
         if problem_id in done:
             continue
         state = series.start_state(pilot, problem_id)
-        result = advance(runner, f"{series.label}:{problem_id}", state)
+        result = advance(runner, f"{series.label}:{problem_id}", state, retry=retry)
         if result.state["suggestions"] is None:
             raise SystemExit(
                 f"{problem_id} stopped as {result.status}: {result.error}\n"
-                "Run the same command to continue."
+                "Inspect uncertain calls before using --retry-uncertain."
             )
         row: Row = {
             "run_id": result.run_id,
@@ -100,12 +98,48 @@ def main() -> None:
     parser.add_argument(
         "--limit", type=int, help="run the first theorems only, to try a model at a low cost"
     )
+    from aware.config import arguments, resolve
+
+    arguments(parser)
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--review", choices=("off", "manual"), default="manual")
+    parser.add_argument("--repetition", default="1")
+    parser.add_argument(
+        "--retry-uncertain",
+        action="store_true",
+        help="repeat a call that was lost or gave an invalid reply",
+    )
     args = parser.parse_args()
     if unknown := set(args.approaches) - set(APPROACHES):
         parser.error(f"unknown approach {', '.join(sorted(unknown))}; choose among {names}")
+    if not args.repetition.strip():
+        parser.error("--repetition must not be empty")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
+    from examples.theorem_agent import durable
+
     try:
+        options, origins = resolve(vars(args))
+        if (
+            args.offline
+            or args.review == "off"
+            or "team" in args.approaches
+            or any(v != "default" for v in origins.values())
+            or args.repetition != "1"
+        ):
+            if "agent-with-decisions" in args.approaches:
+                parser.error("Use the review workflow for decisions")
+            durable.run(
+                options,
+                origins,
+                args.approaches or list(DEFAULT),
+                args.limit,
+                args.offline,
+                args.review,
+                args.repetition,
+                args.retry_uncertain,
+            )
+            return
         model, name = connect(settings())
     except ValueError as error:
         parser.error(str(error))
@@ -119,9 +153,16 @@ def main() -> None:
                 decisions = tuple(read_rows(folder / "decisions.jsonl"))
                 if not decisions:
                     parser.error("no decision is recorded yet; review some suggestions first")
-            run_series(pilot, Series(approach, name, decisions), args.limit, runner, folder)
+            run_series(
+                pilot,
+                Series(approach, name, decisions),
+                args.limit,
+                runner,
+                folder,
+                retry=args.retry_uncertain,
+            )
     except KeyboardInterrupt:
-        parser.exit(130, "\nStopped. Run the same command to continue.\n")
+        parser.exit(130, "\nStopped. Inspect uncertain calls before using --retry-uncertain.\n")
     if name == PLACEHOLDER:
         print(
             "\nNo model is set, so a placeholder answered. Its suggestions only serve to try the"

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
 import statistics
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -10,14 +13,18 @@ from aware.evaluation import (
     EvaluationCase,
     EvaluationResult,
     ranking_result,
+    score_saved_ranking,
     state_metrics,
 )
+from aware.execution import Journal, digest
 from aware.matching import PipelineOutcome
 from aware.matching.catalogue import SQLiteCatalogue
 from aware.matching.model_api import model_workflow
+from aware.storage import SQLiteBenchmarkStore
 from examples.math_results_pilot.pilot import DATA, Pilot, Row, load_pilot, pipeline
 from examples.math_results_pilot.run_benchmark import (
     CACHE,
+    CACHE_SHA256,
     DEFAULT_ENDPOINT,
     MODEL_ID,
     MODEL_REVISION,
@@ -66,6 +73,8 @@ def embedding_rankings(pilot: Pilot) -> dict[str, Rankings]:
     with CACHE.open("rb") as file:
         if file.read(8) == b"version ":
             return {}
+    if hashlib.sha256(CACHE.read_bytes()).hexdigest() != CACHE_SHA256:
+        raise ValueError("Embedding cache digest mismatch")
     flow = model_workflow(
         CountingClient(DEFAULT_ENDPOINT, offline=True),
         embedding_model=MODEL_ID,
@@ -168,7 +177,15 @@ def report(pilot: Pilot, folder: Path = RESULTS, theorems: Collection[str] | Non
         add(name, rankings)
     tried = set()
     for file in sorted((folder / "runs").glob("*.jsonl")):
-        runs = [run for run in read_rows(file) if run["problem_id"] in problems]
+        entries = read_rows(file)
+        if (
+            len({r["problem_id"] for r in entries}) != len(entries)
+            or len({(r["model"], r["approach"], r["version"]) for r in entries}) > 1
+        ):
+            raise ValueError(f"Mixed or duplicate runs in {file}")
+        runs = [
+            run for run in entries if run["problem_id"] in problems and not run.get("simulation")
+        ]
         if not runs:
             continue
         keys = {run["run_id"] for run in runs}
@@ -196,7 +213,56 @@ def summary(pilot: Pilot, folder: Path = RESULTS) -> str:
 
 
 def main() -> None:
-    print(summary(load_pilot(DATA)))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--state-dir", type=Path)
+    args = parser.parse_args()
+    pilot = load_pilot(DATA)
+    if not args.state_dir:
+        print(summary(pilot))
+        return
+    path = args.state_dir / "operations.sqlite3"
+    if not path.exists():
+        parser.error("Missing journal")
+    labels = pilot.references()
+    held = held_out(pilot)
+    with Journal(path).transaction() as db:
+        rows = db.execute(
+            "select output,manifest from operations join runs on run=id "
+            "where location='export' and output is not null order by run"
+        ).fetchall()
+    archive = SQLiteBenchmarkStore(args.state_dir / "scores.sqlite3").outputs
+    if archive is None:
+        parser.error("Incompatible score archive")
+    for output, manifest in rows:
+        row = json.loads(output)
+        key = row["problem_id"]
+        spec = json.loads(manifest)
+        repetition = spec["settings"]["repetition"]
+        configuration = row.get("configuration", row["version"])
+        metrics = score_saved_ranking(
+            archive,
+            ("theorem:" + repetition, configuration, key),
+            digest([spec["definition"], pilot.manifest]),
+            [s["id"] for s in row["suggestions"]],
+            labels.get(key),
+            evaluator="pilot-v1",
+        ).metrics
+        print(
+            json.dumps(
+                {
+                    "evaluator": "pilot-v1",
+                    "run": row["run_id"],
+                    "case": key,
+                    "held_out": key in held,
+                    "labelled": labels.get(key) is not None,
+                    "configuration": configuration,
+                    "repetition": repetition,
+                    "simulation": row["simulation"],
+                    "metrics": metrics,
+                    "usage": row["usage"],
+                }
+            )
+        )
 
 
 if __name__ == "__main__":

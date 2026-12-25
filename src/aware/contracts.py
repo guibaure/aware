@@ -6,6 +6,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Generic, Protocol, TypeVar
 
+from aware.execution import Session
+
 State = TypeVar("State")
 StateContra = TypeVar("StateContra", contravariant=True)
 
@@ -130,11 +132,14 @@ class WorkflowTool(Generic[State]):
         external_effect: Whether the tool acts outside the run, for example by sending a
             message. Such a tool is forbidden unless a policy allows it, and a failure
             leaves the run "uncertain" rather than "failed".
+        durable: Replaces `run` when the runner has a session, which it receives. The function
+            then divides its work into operations of that session.
     """
 
     name: str
     run: Callable[[State, str], State]
     external_effect: bool = False
+    durable: Callable[[State, str, Session], State] | None = None
 
 
 @dataclass(frozen=True)
@@ -144,7 +149,7 @@ class RunResult(Generic[State]):
     Attributes:
         run_id: Identifier with which to resume the run.
         status: "completed", "failed", "awaiting_approval", "rejected", "forbidden",
-            "uncertain" or "limit_reached".
+            "uncertain", "limit_reached", "waiting_children" or "waiting_operation".
         state: The last saved state.
         step_count: Number of tools completed and branches evaluated.
         pending_tool: Tool that waits for an answer, or that failed.

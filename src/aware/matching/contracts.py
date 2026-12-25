@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Protocol, cast
@@ -241,6 +241,25 @@ class Candidate:
 
 
 @dataclass(frozen=True)
+class Decision:
+    """One filtering decision about a candidate.
+
+    Attributes:
+        identity: Identifier of the candidate.
+        verdict: "retained", "excluded" or "indeterminate".
+        rule: The rule applied.
+        reason: Why the rule gives this verdict.
+        evidence: References that support it.
+    """
+
+    identity: str
+    verdict: str
+    rule: str
+    reason: str
+    evidence: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class CandidateBatch:
     """The candidates for one query, best first.
 
@@ -273,6 +292,23 @@ class CandidateBatch:
     def identities(self) -> tuple[str, ...]:
         """Identifiers of the candidates, in order."""
         return tuple(candidate.catalogue_id for candidate in self.candidates)
+
+    @property
+    def decisions(self) -> tuple[Decision, ...]:
+        """The filtering decisions behind this batch, oldest first.
+
+        A stage that builds a new batch gets the log of the earlier filters. If its own log
+        starts with the same decisions, they are taken as inherited and listed once.
+        """
+        log = self.source_provenance.get("filter")
+        return tuple(d for d in log if isinstance(d, Decision)) if isinstance(log, tuple) else ()
+
+    def with_decisions(self, decisions: Iterable[Decision]) -> CandidateBatch:
+        """Return the same candidates with a filtering log. An empty log changes nothing."""
+        log = tuple(decisions)
+        if not log:
+            return self
+        return replace(self, source_provenance={**self.source_provenance, "filter": log})
 
 
 @dataclass(frozen=True)

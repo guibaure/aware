@@ -2,8 +2,10 @@
 
 from collections.abc import Collection, Mapping, Sequence
 
+from aware.execution import digest
 from aware.matching.contracts import PipelineResult
 from aware.matching.engine import Pipeline
+from aware.matching.transitions import checkpoint
 
 
 def run_excluding(
@@ -46,7 +48,9 @@ def run_excluding(
     results = {}
     for excluded, group in groups.items():
         view = {k: v for k, v in catalogue.items() if k not in excluded}
-        for result in pipeline.run_batch(view, group).results:
+        for result in checkpoint(
+            "view:" + digest(sorted(excluded)), pipeline.run_batch, view, group
+        ).results:
             if any(k not in view for k in result.retrieval.identities):
                 raise ValueError("Ineligible candidate returned")
             results[result.query_id] = result

@@ -6,8 +6,13 @@ import math
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
-from typing import cast
+from dataclasses import asdict, dataclass, field
+from typing import TYPE_CHECKING, cast
+
+from aware.execution import digest, encode
+
+if TYPE_CHECKING:
+    from aware.storage import OutputArchive
 
 
 @dataclass(frozen=True)
@@ -385,3 +390,25 @@ def ranking_metrics(
             summary.setdefault(name, None)
             summary.setdefault(f"{name}_denominator", 0)
     return summary
+
+
+def score_saved_ranking(
+    archive: OutputArchive,
+    key: tuple[str, str, str],
+    identity: str,
+    ranked: Sequence[str],
+    reference: AbstractSet[str] | None,
+    *,
+    evaluator: str,
+    cutoffs: Sequence[int] = (1, 5, 10),
+) -> EvaluationResult:
+    """Save an ordered output before attaching a score and reference fingerprint."""
+    archive.save(key, identity, encode(list(ranked)))
+    result = ranking_result(key[2], ranked, reference, cutoffs=cutoffs)
+    archive.score(
+        key,
+        evaluator,
+        digest([sorted(reference) if reference is not None else None, cutoffs]),
+        encode(asdict(result)),
+    )
+    return result
