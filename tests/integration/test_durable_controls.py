@@ -370,6 +370,42 @@ def test_a_known_effect_leaves_nothing_pending(tmp_path, separate, known):
     session.complete(result.state)
 
 
+@pytest.mark.parametrize("table", ["operations", "transitions"])
+def test_a_known_effect_and_its_transition_are_saved_together(tmp_path, table):
+    journal, spec, sent = Journal(tmp_path / "ops", RULES), manifest(tmp_path), []
+
+    def send(state, key):
+        sent.append(key)
+        raise ConnectionError("lost")
+
+    def runner():
+        return WorkflowRunner(
+            {"send": WorkflowTool("send", send, external_effect=True)},
+            definition=WorkflowDefinition(
+                "w", (Step("s", "send", "t"), Step("t", "send")), "s", OBJECTIVE
+            ),
+            policies={"send": ActionPolicy.APPROVAL},
+            session=journal.open("p", spec),
+        )
+
+    runner().start(0)
+    assert runner().resume("p", approve=True).status == "uncertain"
+    with journal.transaction() as db:
+        event = "update of output on operations" if table == "operations" else "insert on events"
+        when = "new.output is not null" if table == "operations" else "new.kind='completed'"
+        db.execute(
+            f"create trigger crash before {event} when {when} "
+            "begin select raise(abort,'crash'); end"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="crash"):
+        runner().resume("p", resolution="completed", completed_state=1)
+    with journal.transaction() as db:
+        db.execute("drop trigger crash")
+        assert db.execute("select output from operations").fetchone() == (None,)
+    result = runner().resume("p", resolution="retry")
+    assert (result.status, result.state, len(sent)) == ("awaiting_approval", 1, 1)
+
+
 def test_a_durable_step_settles_its_own_operations(tmp_path):
     session = Journal(tmp_path / "ops", RULES).open("p", manifest(tmp_path))
     lose = Mock(side_effect=ConnectionError("lost"))
