@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from aware import ExecutionManifest, Journal, MatchingWorkflow, WorkflowRunner
@@ -242,14 +244,14 @@ def test_a_repeated_filter_keeps_its_log_wherever_the_run_stops(tmp_path):
 RECORDS = {"p": "pear", "a": "apple", "f": "fig"}
 
 
-def lexical_run(tmp_path, record_text, *, model_stages=(), stages=None):
+def lexical_run(tmp_path, record_text, *, model_stages=(), stages=None, records=RECORDS):
     """Return a function that starts a run on batches, one step for each."""
     flow = MatchingWorkflow.lexical(record_text=record_text)
     for name, stage in (stages or {}).items():
         flow = flow.then(name, stage)
     spec = ExecutionManifest("v1", *resolve({}, {}, None), OBJECTIVE)
     bindings = {
-        "catalogue": RECORDS,
+        "catalogue": records,
         "catalogue_revision": "1",
         "external_effect": False,
         "model_stages": model_stages,
@@ -316,6 +318,48 @@ def test_a_preparation_that_asked_a_model_stays_in_its_run(tmp_path):
     again, _ = run("again", fruit)
     assert asked == ["pear", "apple", "fig"] * 2
     assert session.usage()["calls"] == again.usage()["calls"] == 3
+
+
+def test_another_catalogue_with_the_same_revision_shares_nothing(tmp_path):
+    for key, records in ("first", {"x": "apple"}), ("second", {"x": "pear"}):
+        _, (results,) = lexical_run(tmp_path, str, records=records)(key, {"queries": ["apple"]})
+        assert results == [("x",) if key == "first" else ()]
+
+
+def test_a_batch_prepared_from_the_reply_of_a_model_is_not_shared(tmp_path, monkeypatch):
+    from aware.matching.preparation import BuilderPreparation
+    from aware.matching.transitions import model_call
+
+    prepare_catalogue = BuilderPreparation.prepare_catalogue
+    prepare_batch = BuilderPreparation.prepare_batch
+    replies = iter(["apple", "pear"])
+
+    def translate(self, catalogue, requirements):
+        context = prepare_catalogue(self, catalogue, requirements)
+        word = model_call("translate", {}, lambda: next(replies))
+        return replace(context, records={**context.records, "word": word})
+
+    def rewrite(self, queries, catalogue, requirements):
+        contexts = prepare_batch(self, queries, catalogue, requirements)
+        return tuple(replace(item, source=catalogue.records["word"]) for item in contexts)
+
+    monkeypatch.setattr(BuilderPreparation, "prepare_catalogue", translate)
+    monkeypatch.setattr(BuilderPreparation, "prepare_batch", rewrite)
+    run = lexical_run(tmp_path, str)
+    for key, found in ("first", "a"), ("second", "p"):
+        _, (results,) = run(key, {"queries": ["any"]})
+        assert results == [(found,)]
+
+
+def test_an_opaque_catalogue_stays_in_its_run(tmp_path):
+    from aware.matching.transitions import Scope, checkpoint, recording
+
+    journal, prepared = Journal(tmp_path / "db", RULES), []
+    spec = ExecutionManifest("v1", *resolve({}, {}, None), OBJECTIVE)
+    for key in "first", "first", "second":
+        with recording(Scope(journal.open(key, spec), "match/0", "inputs", (), "flow", "match/0")):
+            checkpoint("catalogue", lambda k=key: prepared.append(k), shared=object)
+    assert prepared == ["first", "second"]
 
 
 @pytest.mark.parametrize("opaque", [True, False])

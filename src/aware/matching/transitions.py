@@ -2,7 +2,7 @@
 
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
@@ -56,16 +56,18 @@ class DecisionRequiredError(RuntimeError):
     """A person or an application must decide before this stage can continue."""
 
 
-def checkpoint(name: str, invoke: Callable[..., T], *args: Any, shared: Any = None) -> T:
+def checkpoint(
+    name: str, invoke: Callable[..., T], *args: Any, shared: Callable[[], Any] | None = None
+) -> T:
     """Memoise deterministic transitions and explicitly declared opaque model stages.
 
     Args:
         name: Name of the transition.
         invoke: Computes it.
         args: Its arguments.
-        shared: For a preparation, what it depends on besides the compiled workflow and the
-            eligible records. Every invocation with the same dependencies uses one copy, even
-            in another run, unless a model contributed to it: it then stays in its run.
+        shared: For a preparation, returns what it depends on besides the compiled workflow.
+            Every invocation with the same dependencies uses one copy, even in another run,
+            unless this preparation asks a model: it then stays in its run.
     """
     scope = _current.get()
     if scope is None:
@@ -83,12 +85,12 @@ def checkpoint(name: str, invoke: Callable[..., T], *args: Any, shared: Any = No
 
             return model_call("invoke", {"identity": scope.identity}, opaque)
         session = scope.session
-        # The path from the root also names the eligible records.
-        copy = (
-            SHARED + digest([scope.workflow, path.removeprefix(scope.root), codec.encode(shared)])
-            if shared is not None
-            else ""
-        )
+        copy = ""
+        if shared is not None:
+            transition = path.removeprefix(scope.root)
+            # Nothing tells whether two opaque catalogues are the same, so they share nothing.
+            with suppress(TypeError):
+                copy = SHARED + digest([scope.workflow, transition, codec.encode(shared())])
         with session.journal.transaction() as db:
             row = db.execute(
                 "select identity,data from matching_steps where run=? and path=?",
