@@ -6,8 +6,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
-from functools import cached_property
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import local
 from typing import Any, Protocol, cast
@@ -378,13 +377,24 @@ class Session:
     settings: dict[str, Any]
 
     retry_pending: bool = False
+    _objective: ObjectiveSpec | None = field(default=None, init=False, repr=False)
 
-    @cached_property
+    # On Python 3.11, `cached_property` holds one lock for every session while it reads. A thread
+    # that needs it inside a transaction would block the thread that holds it.
+    @property
     def objective(self) -> ObjectiveSpec:
         """What the current step must achieve. A run starts with the objective of its manifest."""
-        with self.journal.transaction() as db:
-            (saved,) = db.execute("select manifest from runs where id=?", (self.key,)).fetchone()
-        return ExecutionManifest.decode(saved).objective
+        if self._objective is None:
+            with self.journal.transaction() as db:
+                (saved,) = db.execute(
+                    "select manifest from runs where id=?", (self.key,)
+                ).fetchone()
+            self._objective = ExecutionManifest.decode(saved).objective
+        return self._objective
+
+    @objective.setter
+    def objective(self, value: ObjectiveSpec) -> None:
+        self._objective = value
 
     @contextmanager
     def change(self, location: str, kind: str) -> Iterator[sqlite3.Connection]:

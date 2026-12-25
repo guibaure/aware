@@ -1,5 +1,8 @@
 """Failures, cancellation, resolution and audited changes in a group of children."""
 
+from concurrent.futures import ThreadPoolExecutor
+from time import sleep
+
 import pytest
 
 from aware import (
@@ -202,3 +205,14 @@ def test_a_closed_child_has_no_pending_operation(tmp_path):
         pending = Control(journal, {}, 5).status(db, "p")["pending"]
     # Only the child that is still open can be reconciled.
     assert [item["run"] for item in pending] == [delegate(parent, "g", SPECS)[1]]
+
+
+def test_a_transaction_reads_an_objective_while_another_session_waits(tmp_path):
+    journal, _, parent = start(tmp_path)
+    first, second = (child_session(parent, key) for key in delegate(parent, "g", SPECS))
+    with ThreadPoolExecutor(1) as pool:
+        with journal.transaction():
+            waiting = pool.submit(lambda: second.objective)
+            sleep(0.2)  # Without it, the test could pass by luck, but never fail.
+            assert first.objective == OBJECTIVE.within(parent.objective)
+        assert waiting.result() == first.objective
