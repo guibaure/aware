@@ -30,7 +30,7 @@ The example uses a simulated model and needs no API key.
 
 ```sh
 python -m pip install .
-python -m examples.theorem_agent.run team --offline --limit 1
+python -m examples.theorem_agent.run team --offline --limit 1 --state-dir .aware
 python -m examples.theorem_agent.evaluate --state-dir .aware
 ```
 
