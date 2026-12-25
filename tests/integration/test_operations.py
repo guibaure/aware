@@ -408,3 +408,36 @@ os._exit(17)
     else:
         assert session.perform("step", {}, unexpected, int, model=True) == 7
     assert len((tmp_path / "calls").read_text().splitlines()) == 1
+
+
+def test_schedule_partial_group(tmp_path):
+    from threading import Barrier
+
+    from aware.agents import BudgetGrant, DelegationSpec, _schedule
+
+    settings, origins = resolve({"parallelism": "2"}, {}, tmp_path / "none")
+    manifest = ExecutionManifest("parallel", settings, origins)
+    db = Journal(tmp_path / "db")
+    parent = db.open("parent", manifest)
+    specs = tuple(DelegationSpec("task", i, ("local",), BudgetGrant(0)) for i in range(2))
+    barrier = Barrier(2, timeout=5)
+
+    def interrupted(child):
+        barrier.wait()
+        if child.settings["context"] == 0:
+            raise RuntimeError("interrupted")
+        return "second"
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        _schedule(parent, "tasks", specs, interrupted)
+    current = db.open("parent", manifest)
+    with pytest.raises(RuntimeError, match="Stale owner"):
+        _schedule(parent, "tasks", specs, lambda _: pytest.fail())
+
+    def recover(child):
+        assert child.settings["context"] == 0
+        return "first"
+
+    result = _schedule(current, "tasks", specs, recover)
+    assert [item.output for item in result.children] == ["first", "second"]
+    assert _schedule(current, "tasks", specs, lambda _: pytest.fail()) == result

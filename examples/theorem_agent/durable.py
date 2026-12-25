@@ -5,7 +5,7 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from aware.agents import BudgetGrant, DelegationSpec, child_session, delegate, finish, join
+from aware.agents import BudgetGrant, DelegationSpec, _schedule
 from aware.execution import (
     ExecutionManifest,
     Executor,
@@ -84,16 +84,11 @@ def role(
             min(parent.settings["max_attempts"], parent.settings["max_model_calls"]) if model else 0
         ),
     )
-    (key,) = delegate(parent, name, (spec,))
-    result = join(parent, name)
-    if result is None:
-        child = child_session(parent, key)
-        child.retry_pending = parent.retry_pending
-        output = child.perform(name, child.settings["context"], execute, validate, model=model)
-        finish(child, output)
-        result = join(parent, name)
-    if result is None:
-        raise RuntimeError("Missing child")
+
+    def invoke(child: Session) -> Any:
+        return child.perform(name, child.settings["context"], execute, validate, model=model)
+
+    result = _schedule(parent, name, (spec,), invoke)
     return result.children[0].output
 
 

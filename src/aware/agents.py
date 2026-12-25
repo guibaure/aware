@@ -1,6 +1,8 @@
 """Persist isolated children, explicit grants and ordered joins."""
 
 import json
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -155,3 +157,55 @@ def join(parent: Session, group: str) -> JoinResult | None:
     if any(row[0] is None for row in rows):
         return None
     return JoinResult(tuple(ChildResult(**json.loads(row[0])) for row in rows))
+
+
+def _schedule(
+    parent: Session, group: str, specs: tuple[DelegationSpec, ...], run: Callable[[Session], Any]
+) -> JoinResult:
+    """Run outstanding children under the parent's concurrency limit."""
+    keys = delegate(parent, group, specs)
+
+    def dispatch(key: str) -> None:
+        with parent.journal.transaction() as db:
+            row = db.execute(
+                "select runs.manifest, links.result from links join runs on child=id "
+                "where child=? and parent=?",
+                (key, parent.key),
+            ).fetchone()
+            if row[1] is not None:
+                return
+            if not db.execute(
+                "select 1 from runs where id=? and generation=? and revision=?",
+                (parent.key, parent.generation, parent.revision),
+            ).fetchone():
+                raise RuntimeError("Stale owner")
+            if db.execute(
+                "select 1 from events where run in (?,?) and kind='cancelled'", (parent.key, key)
+            ).fetchone():
+                raise RuntimeError("Run cancelled")
+            generation, revision = db.execute(
+                "update runs set generation=generation+1 where id=? returning generation,revision",
+                (key,),
+            ).fetchone()
+            child = Session(
+                parent.journal,
+                key,
+                generation,
+                revision,
+                json.loads(row[0])["settings"],
+                parent.retry_pending,
+            )
+        finish(child, run(child))
+
+    limit = min(len(keys), parent.settings.get("parallelism", 1))
+    if limit == 1:
+        for key in keys:
+            dispatch(key)
+    else:
+        with ThreadPoolExecutor(limit) as pool:
+            for _ in pool.map(dispatch, keys):
+                pass
+    result = join(parent, group)
+    if result is None:
+        raise RuntimeError("Missing child")
+    return result
