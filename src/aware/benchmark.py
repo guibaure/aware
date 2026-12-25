@@ -233,6 +233,7 @@ class BenchmarkRunner:
             case_id: Identifier of the case.
             result: The verified result, if the case did complete.
             retry: Whether to run the case again. Provide either this or `result`.
+            repetition: Identifier of the trial. "1" is the first trial.
 
         Raises:
             ValueError: If the answer is missing, ambiguous or about another case, or if the
@@ -266,6 +267,7 @@ class BenchmarkRunner:
             cases: The cases, each with its own identifier.
             configurations: The configurations to run, by name. The codec must be able to
                 encode them.
+            repetition: Identifier of the trial. "1" is the first trial.
 
         Returns:
             The report, including the results stored by earlier calls.

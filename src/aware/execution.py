@@ -143,7 +143,8 @@ class Journal:
         """Claim a specific revision using the last authorised settings."""
         with self.transaction() as db:
             row = db.execute(
-                "update runs set generation=generation+1, revision=revision+1 where id=? and revision=? "
+                "update runs set generation=generation+1, revision=revision+1 "
+                "where id=? and revision=? "
                 "returning generation,manifest",
                 (key, revision),
             ).fetchone()

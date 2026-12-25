@@ -272,7 +272,8 @@ class OutputArchive:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("insert or ignore into outputs values (?,?,?,?,?)", (*key, identity, data))
             if db.execute(
-                "select identity,data from outputs where campaign=? and configuration=? and case_id=?",
+                "select identity,data from outputs "
+                "where campaign=? and configuration=? and case_id=?",
                 key,
             ).fetchone() != (identity, data):
                 raise ValueError("Output identity or content changed")
@@ -281,7 +282,8 @@ class OutputArchive:
         """Reject a changed case, dataset, workflow or configuration."""
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute(
-                "select identity,data from outputs where campaign=? and configuration=? and case_id=?",
+                "select identity,data from outputs "
+                "where campaign=? and configuration=? and case_id=?",
                 key,
             ).fetchone()
         if row and row[0] != identity:
@@ -295,7 +297,8 @@ class OutputArchive:
                 "insert or ignore into scores values (?,?,?,?,?,?)", (*key, evaluator, labels, data)
             )
             if db.execute(
-                "select data from scores where campaign=? and configuration=? and case_id=? and evaluator=? and labels=?",
+                "select data from scores where campaign=? and configuration=? "
+                "and case_id=? and evaluator=? and labels=?",
                 (*key, evaluator, labels),
             ).fetchone() != (data,):
                 raise ValueError("Evaluator returned conflicting scores")
