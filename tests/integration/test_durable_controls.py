@@ -3,10 +3,21 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from threading import Barrier
+from unittest.mock import Mock
 
 import pytest
 
-from aware import ExecutionManifest, Journal, OperationResult
+from aware import (
+    ActionPolicy,
+    ExecutionManifest,
+    Journal,
+    OperationResult,
+    SQLiteRunStore,
+    Step,
+    WorkflowDefinition,
+    WorkflowRunner,
+    WorkflowTool,
+)
 from aware.config import resolve
 from aware.control import Control
 from aware.execution import digest
@@ -288,3 +299,58 @@ def test_three_model_roles_and_budget(tmp_path):
         assert len(result["suggestions"]) == 10
         assert session.usage()["usage"] == {"prompt_tokens": 12}
     assert seen == ["research", "rank", "critique"]
+
+
+@pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("known", [False, True])
+def test_a_known_effect_leaves_nothing_pending(tmp_path, separate, known):
+    journal, spec, sent = Journal(tmp_path / "ops", RULES), manifest(tmp_path), []
+
+    def send(state, key):
+        sent.append(key)
+        raise ConnectionError("lost")
+
+    def runner(session):
+        tool = WorkflowTool("send", send, external_effect=True)
+        flow = WorkflowDefinition("w", (Step("s", "send"),), "s", OBJECTIVE)
+        store = SQLiteRunStore(tmp_path / "runs") if separate else None
+        policies = {"send": ActionPolicy.AUTOMATIC}
+        return WorkflowRunner(
+            {"send": tool}, store, definition=flow, policies=policies, session=session
+        )
+
+    assert runner(journal.open("p", spec)).start({"sent": False}).status == "uncertain"
+    session = journal.open("p", spec)
+    if known:  # The reply is in the journal, so nobody has to state the outcome.
+        (_, location, attempt), *_ = session.context().uncertain
+        session.reconcile(location, attempt, OperationResult('{"sent":true}', {}), "provider log")
+        with pytest.raises(ValueError, match="saved"):
+            runner(session).resume("p", resolution="completed", completed_state={"sent": True})
+        result = runner(session).resume("p", resolution="retry")
+    else:
+        result = runner(session).resume("p", resolution="completed", completed_state={"sent": True})
+        assert result.trace[-1]["outcome"] == "resolved_completed"
+    assert (result.status, result.state, len(sent)) == ("completed", {"sent": True}, 1)
+    assert session.context().uncertain == ()
+    session.complete(result.state)
+
+
+def test_a_durable_step_settles_its_own_operations(tmp_path):
+    session = Journal(tmp_path / "ops", RULES).open("p", manifest(tmp_path))
+    lose = Mock(side_effect=ConnectionError("lost"))
+
+    def step(state, key, session):
+        return session.perform("ask", {}, lose, str, model=True)
+
+    tool = WorkflowTool("ask", lambda state, key: state, external_effect=True, durable=step)
+    flow = WorkflowDefinition("w", (Step("s", "ask"),), "s", OBJECTIVE)
+    policies = {"ask": ActionPolicy.AUTOMATIC}
+    runner = WorkflowRunner({"ask": tool}, definition=flow, policies=policies, session=session)
+    assert runner.start("q").status == "uncertain"
+    with pytest.raises(ValueError, match="Reconcile the operation 'ask'"):
+        runner.resume("p", resolution="completed", completed_state="a")
+    ((_, location, attempt),) = session.context().uncertain
+    session.reconcile(location, attempt, OperationResult("a", {}), "provider log")
+    result = runner.resume("p", resolution="retry")
+    assert (result.status, result.state) == ("completed", "a")
+    lose.assert_called_once()
