@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -89,6 +90,7 @@ def replay(database, *args):
     module = "examples.math_results_pilot.run_benchmark"
     return subprocess.run(
         [sys.executable, "-m", module, "--offline", "--database", str(database), *args],
+        env={**os.environ, "AWARE_STATE_DIR": str(database.parent)},
         cwd=REPOSITORY,
         capture_output=True,
         text=True,
@@ -107,6 +109,31 @@ def test_replay_gives_the_recorded_rankings(tmp_path):
     experiment = json.loads((RESULTS / "performance.json").read_text())["embedding_experiment"]
     assert report["ranked_id_sha256"] == experiment["runs"]["warm"]["ranked_id_sha256"]
     assert report["embedding_api_calls"] == 0
+
+
+def test_evaluate_only_without_embedding_cache(tmp_path, monkeypatch, capsys):
+    from examples.math_results_pilot import run_benchmark
+
+    def offline_rankings(parser, args, pilot):
+        assert args.offline
+        rankings = {key: sorted(ids)[:1] for key, ids in pilot.references().items()}
+        return {"rankings": {"hybrid": rankings}, "report": {}}
+
+    monkeypatch.setenv("AWARE_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(run_benchmark, "execute", offline_rankings)
+    monkeypatch.setattr(sys, "argv", ["run_benchmark", "--offline"])
+    run_benchmark.main()
+    first = json.loads(capsys.readouterr().out)
+    assert first["reused"] is False
+
+    missing = tmp_path / "missing.sqlite3"
+    result = replay(missing, "--evaluate-only")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["reused"] is True
+    assert report["embedding_api_calls"] == 0
+    assert report["macro_recall_at_k"] == first["macro_recall_at_k"]
+    assert not missing.exists()
 
 
 def test_replay_needs_the_git_lfs_contents(tmp_path):
